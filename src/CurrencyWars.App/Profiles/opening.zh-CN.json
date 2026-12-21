@@ -1,0 +1,62 @@
+{
+  "entrance": {
+    "area": { "left": 0.53, "top": 0.70, "right": 1.0, "bottom": 1.0 },
+    "labels": ["开始货币战争"]
+  },
+  "standardMode": {
+    "area": { "left": 0.52, "top": 0.70, "right": 1.0, "bottom": 1.0 },
+    "labels": ["进入标准博弈", "开始标准博弈", "标准博弈"]
+  },
+  "startMatch": {
+    "area": { "left": 0.52, "top": 0.68, "right": 1.0, "bottom": 1.0 },
+    "labels": ["开始对局"]
+  },
+  "modifierNext": {
+    "area": { "left": 0.63, "top": 0.75, "right": 1.0, "bottom": 1.0 },
+    "labels": ["下一步"]
+  },
+  "modifierHints": {
+    "area": { "left": 0.0, "top": 0.0, "right": 1.0, "bottom": 0.90 },
+    "labels": ["敌人难度", "随从强化", "沉重脚步", "变宝为废", "位面强化"]
+  },
+  "modifierTerms": { "left": 0.04, "top": 0.38, "right": 0.96, "bottom": 0.86 },
+  "continueOverlay": {
+    "area": { "left": 0.15, "top": 0.30, "right": 0.85, "bottom": 1.0 },
+    "labels": ["点击空白处继续", "点击空白继续", "点击任意处继续"]
+  },
+  "investmentEntry": {
+    "area": { "left": 0.05, "top": 0.0, "right": 0.95, "bottom": 0.22 },
+    "labels": ["投资环境"]
+  },
+  "investmentChoices": {
+    "area": { "left": 0.05, "top": 0.68, "right": 0.95, "bottom": 1.0 },
+    "labels": ["剩余次数"]
+  },
+  "investmentCards": [
+    { "left": 0.105, "top": 0.185, "right": 0.35, "bottom": 0.50 },
+    { "left": 0.377, "top": 0.185, "right": 0.62, "bottom": 0.50 },
+    { "left": 0.649, "top": 0.185, "right": 0.893, "bottom": 0.50 }
+  ],
+  "specialInvestments": ["蓝海", "蓝嗨", "蓝烸", "蓝塰", "特邀专家", "专家研讨会"],
+  "confirmInvestment": {
+    "area": { "left": 0.40, "top": 0.78, "right": 0.79, "bottom": 0.99 },
+    "labels": ["确认", "确定", "确认投资"]
+  },
+  "board": {
+    "area": { "left": 0.0, "top": 0.0, "right": 1.0, "bottom": 0.88 },
+    "labels": ["备战阶段", "出战"]
+  },
+  "exitBoard": { "x": 0.035, "y": 0.055 },
+  "abandon": {
+    "area": { "left": 0.18, "top": 0.43, "right": 0.82, "bottom": 0.86 },
+    "labels": ["放弃并结算"]
+  },
+  "settlementNext": {
+    "area": { "left": 0.28, "top": 0.67, "right": 0.97, "bottom": 1.0 },
+    "labels": ["下一步", "下一页", "前往结算"]
+  },
+  "settlementReturn": {
+    "area": { "left": 0.28, "top": 0.67, "right": 0.97, "bottom": 1.0 },
+    "labels": ["返回货币战争", "返回"]
+  }
+}

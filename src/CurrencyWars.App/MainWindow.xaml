@@ -1,0 +1,59 @@
+<Window x:Class="CurrencyWars.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="货币战争 · 开局助手" Width="620" Height="705"
+        MinWidth="440" MinHeight="420" WindowStartupLocation="CenterScreen"
+        FontFamily="Microsoft YaHei UI" FontSize="14" Background="#F3F5F8" Foreground="#1A2535">
+    <Window.Resources>
+        <Style TargetType="TextBox">
+            <Setter Property="Padding" Value="8,4"/>
+            <Setter Property="BorderBrush" Value="#BBC5D3"/>
+            <Setter Property="MinHeight" Value="32"/>
+        </Style>
+        <Style TargetType="Button">
+            <Setter Property="Padding" Value="13,5"/>
+            <Setter Property="MinHeight" Value="32"/>
+            <Setter Property="Margin" Value="0,0,8,0"/>
+        </Style>
+        <Style TargetType="Label">
+            <Setter Property="Padding" Value="0,0,0,5"/>
+        </Style>
+    </Window.Resources>
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="25,22">
+            <TextBlock Text="货币战争开局助手" FontSize="25" FontWeight="SemiBold"/>
+            <TextBlock Margin="0,7,0,17" Text="在游戏打开「开始货币战争」入口，启动后切回游戏。"
+                       TextWrapping="Wrap" Foreground="#49596D"/>
+            <Border Background="White" CornerRadius="10" Padding="16" BorderBrush="#D7DEE8" BorderThickness="1">
+                <StackPanel x:Name="SettingsPanel">
+                    <Label Content="目标词条" Target="{Binding ElementName=RequiredBox}"/>
+                    <TextBox x:Name="RequiredBox" AcceptsReturn="True" TextWrapping="Wrap"
+                             MaxHeight="90" VerticalScrollBarVisibility="Auto"/>
+                    <CheckBox x:Name="AllBox" Margin="0,7,0,13" Content="目标词条须全部命中"/>
+                    <Label Content="排除词条" Target="{Binding ElementName=ExcludedBox}"/>
+                    <TextBox x:Name="ExcludedBox" AcceptsReturn="True" TextWrapping="Wrap"
+                             MaxHeight="90" VerticalScrollBarVisibility="Auto" Margin="0,0,0,12"/>
+                    <Label Content="目标投资环境" Target="{Binding ElementName=InvestmentBox}"/>
+                    <TextBox x:Name="InvestmentBox" AcceptsReturn="True" TextWrapping="Wrap"
+                             MaxHeight="90" VerticalScrollBarVisibility="Auto"/>
+                    <TextBlock Margin="0,6,0,12" FontSize="12" TextWrapping="Wrap" Foreground="#49596D"
+                               Text="多个名称用逗号或换行分隔。留空的条件不参与筛选。"/>
+                    <StackPanel Orientation="Horizontal">
+                        <Label Content="最多尝试轮数" Target="{Binding ElementName=RoundLimitBox}"
+                               VerticalAlignment="Center" Padding="0" Margin="0,0,10,0"/>
+                        <TextBox x:Name="RoundLimitBox" Width="70" MaxLength="3"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+            <WrapPanel Margin="0,14,0,10">
+                <Button x:Name="StartButton" Content="开始刷开局" Click="Start_Click" FontWeight="SemiBold"/>
+                <Button x:Name="StopButton" Content="停止（F8）" Click="Stop_Click" IsEnabled="False"/>
+                <Button x:Name="InspectButton" Content="截图诊断" Click="Inspect_Click"/>
+                <Button Content="打开诊断目录" Click="OpenDiagnostics_Click"/>
+            </WrapPanel>
+            <TextBlock x:Name="StatusText" Text="等待启动" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,8"/>
+            <TextBox x:Name="LogBox" Height="126" IsReadOnly="True" TextWrapping="Wrap"
+                     VerticalScrollBarVisibility="Auto" AutomationProperties.Name="运行日志"/>
+        </StackPanel>
+    </ScrollViewer>
+</Window>

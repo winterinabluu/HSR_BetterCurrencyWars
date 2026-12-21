@@ -1,0 +1,265 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Interop;
+using CurrencyWars.Core;
+using Native = CurrencyWars.App.WindowsGameScreen.Native;
+
+namespace CurrencyWars.App;
+
+public partial class MainWindow : Window
+{
+    private const int StopHotKeyId = 1;
+    private static readonly string DataDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BetterCurrencyWars");
+    private static readonly string SettingsPath = Path.Combine(DataDirectory, "settings.json");
+    private static readonly string DiagnosticDirectory = Path.Combine(DataDirectory, "diagnostics");
+    private CancellationTokenSource? _run;
+    private bool _closing;
+    private bool _hotKeyRegistered;
+    private HwndSource? _windowSource;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        LoadSettings();
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        _windowSource = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
+        _windowSource?.AddHook(WindowMessage);
+    }
+
+    private IntPtr WindowMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (message == 0x0312 && wParam.ToInt32() == StopHotKeyId)
+        {
+            _run?.Cancel();
+            handled = true;
+        }
+
+        return IntPtr.Zero;
+    }
+
+    private async void Start_Click(object sender, RoutedEventArgs e)
+    {
+        if (!int.TryParse(RoundLimitBox.Text, out int rounds))
+        {
+            SetStatus("最多尝试轮数请输入 1 到 999。");
+            return;
+        }
+
+        var settings = new OpeningSettings
+        {
+            RequiredModifiers = RequiredBox.Text,
+            ExcludedModifiers = ExcludedBox.Text,
+            TargetInvestments = InvestmentBox.Text,
+            RequireAllModifiers = AllBox.IsChecked == true,
+            MaxRounds = rounds
+        };
+        try
+        {
+            settings.Validate();
+            SaveSettings(settings);
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException)
+        {
+            SetStatus(error.Message);
+            return;
+        }
+
+        await RunAsync(settings);
+    }
+
+    private async void Inspect_Click(object sender, RoutedEventArgs e) => await RunAsync(null);
+
+    private async Task RunAsync(OpeningSettings? settings)
+    {
+        if (_run is not null)
+        {
+            return;
+        }
+
+        var handle = new WindowInteropHelper(this).Handle;
+        _hotKeyRegistered = Native.RegisterHotKey(handle, StopHotKeyId, 0x4000, 0x77);
+        if (!_hotKeyRegistered && settings is not null)
+        {
+            SetStatus("F8 已被其他程序占用。释放 F8 后可以开始。");
+            return;
+        }
+
+        using var cancellation = new CancellationTokenSource();
+        _run = cancellation;
+        SetRunning(true);
+        LogBox.Clear();
+        SetStatus("请在 12 秒内切回游戏。");
+
+        WindowsGameScreen? game = null;
+        try
+        {
+            OpeningProfile? profile = settings is null ? null : OpeningProfile.Load(
+                Path.Combine(AppContext.BaseDirectory, "Profiles", "opening.zh-CN.json"));
+            game = await WindowsGameScreen.WaitForGameAsync(cancellation.Token);
+            await Task.Delay(500, cancellation.Token);
+            if (settings is null)
+            {
+                await game.ReadAsync(cancellation.Token);
+                game.SaveDiagnostics(DiagnosticDirectory);
+                SetStatus("诊断截图和 OCR 文字已保存。");
+                return;
+            }
+
+            var runner = new OpeningRunner(game, profile!, SetStatus);
+            var result = await runner.RunAsync(settings, cancellation.Token);
+            if (!result.Matched)
+            {
+                SetStatus(result.Message);
+            }
+
+            System.Media.SystemSounds.Asterisk.Play();
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            SetStatus("已停止。");
+        }
+        catch (Exception error)
+        {
+            SetStatus($"已停止 · {error.Message}");
+            if (game is not null)
+            {
+                try
+                {
+                    game.SaveDiagnostics(DiagnosticDirectory);
+                }
+                catch (Exception diagnosticError)
+                {
+                    AppendLog($"保存诊断失败 · {diagnosticError.Message}");
+                }
+            }
+        }
+        finally
+        {
+            game?.Dispose();
+            ReleaseHotKey(handle);
+            _run = null;
+            if (!_closing)
+            {
+                SetRunning(false);
+            }
+        }
+    }
+
+    private void Stop_Click(object sender, RoutedEventArgs e) => _run?.Cancel();
+
+    private void OpenDiagnostics_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Directory.CreateDirectory(DiagnosticDirectory);
+            Process.Start(new ProcessStartInfo(DiagnosticDirectory) { UseShellExecute = true });
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception)
+        {
+            AppendLog($"打开诊断目录失败 · {error.Message}");
+        }
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        _closing = true;
+        _run?.Cancel();
+        ReleaseHotKey(new WindowInteropHelper(this).Handle);
+        _windowSource?.RemoveHook(WindowMessage);
+        base.OnClosing(e);
+    }
+
+    private void ReleaseHotKey(IntPtr handle)
+    {
+        if (_hotKeyRegistered)
+        {
+            Native.UnregisterHotKey(handle, StopHotKeyId);
+            _hotKeyRegistered = false;
+        }
+    }
+
+    private void SetRunning(bool running)
+    {
+        StartButton.IsEnabled = !running;
+        InspectButton.IsEnabled = !running;
+        SettingsPanel.IsEnabled = !running;
+        StopButton.IsEnabled = running;
+    }
+
+    private void SetStatus(string message)
+    {
+        if (!_closing)
+        {
+            StatusText.Text = message;
+            AppendLog(message);
+        }
+    }
+
+    private void AppendLog(string message)
+    {
+        if (_closing)
+        {
+            return;
+        }
+
+        if (LogBox.LineCount > 300)
+        {
+            int start = LogBox.GetCharacterIndexFromLineIndex(LogBox.LineCount - 200);
+            if (start > 0)
+            {
+                LogBox.Text = LogBox.Text[start..];
+            }
+        }
+
+        LogBox.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
+        LogBox.ScrollToEnd();
+    }
+
+    private void LoadSettings()
+    {
+        var settings = new OpeningSettings();
+        try
+        {
+            if (File.Exists(SettingsPath))
+            {
+                settings = JsonSerializer.Deserialize<OpeningSettings>(File.ReadAllText(SettingsPath)) ?? settings;
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            SetStatus($"读取上次的筛选条件失败 · {error.Message}");
+        }
+
+        RequiredBox.Text = settings.RequiredModifiers;
+        ExcludedBox.Text = settings.ExcludedModifiers;
+        InvestmentBox.Text = settings.TargetInvestments;
+        AllBox.IsChecked = settings.RequireAllModifiers;
+        RoundLimitBox.Text = settings.MaxRounds.ToString();
+    }
+
+    private static void SaveSettings(OpeningSettings settings)
+    {
+        Directory.CreateDirectory(DataDirectory);
+        string stagingPath = Path.Combine(DataDirectory, $"settings-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllText(stagingPath, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(stagingPath, SettingsPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(stagingPath))
+            {
+                File.Delete(stagingPath);
+            }
+        }
+    }
+}
