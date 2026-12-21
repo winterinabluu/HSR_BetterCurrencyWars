@@ -29,6 +29,47 @@ public sealed class OpeningRunnerTests
     }
 
     [Fact]
+    public async Task EntranceAcceptsLatinNoiseObservedInReportedScreenshot()
+    {
+        var reportedOcr = Frame(("' 、 · “ 开 始 r 货 币 战 争", 0.765, 0.954),
+            ("货 币 战 争", 0.079, 0.018));
+        var game = new ScriptedGame(reportedOcr, Standard, Start, Terms("忍无可忍"));
+        var result = await Run(game, new() { RequiredModifiers = "忍无可忍" });
+
+        Assert.True(result.Matched);
+        Assert.Equal(new Position(0.765, 0.954), game.Clicks[0].Position);
+    }
+
+    [Fact]
+    public async Task PauseDoesNotConsumePageTimeoutAndMovedClickUsesNewFrame()
+    {
+        var moved = Frame(("开始货币战争", 0.84, 0.92));
+        var game = new ScriptedGame(Entrance, Start, Terms("忍无可忍"))
+        {
+            PausedFrames = 30,
+            MoveOnFirstClick = moved
+        };
+        var result = await Run(game, new() { RequiredModifiers = "忍无可忍" }, timeoutMs: 25);
+
+        Assert.True(result.Matched);
+        Assert.Same(moved, game.Clicks[0].Screen);
+        Assert.Equal(new Position(0.84, 0.92), game.Clicks[0].Position);
+    }
+
+    [Fact]
+    public void CatalogMergesManualAndFormerlySelectedNames()
+    {
+        var catalog = OpeningCatalog.Parse("""
+            { "revision": 1, "modifiers": ["忍无可忍"], "investments": ["银·金·彩"] }
+            """);
+        string[] merged = OpeningCatalog.Merge(catalog.Investments, ["银金彩", "英雄登场"], ["彩虹时代"]);
+        Assert.Equal(["银·金·彩", "英雄登场", "彩虹时代"], merged);
+        Assert.Throws<InvalidDataException>(() => OpeningCatalog.Parse("""
+            { "revision": 1, "modifiers": ["忍无可忍"], "investments": [] }
+            """));
+    }
+
+    [Fact]
     public async Task MissingInvestmentReturnsToEntranceAndSecondRoundStopsAtChoices()
     {
         var matching = Cards("剩余次数 1", 0.87, "彩 虹 时 代", "普通投资", "头彩");
@@ -137,12 +178,20 @@ public sealed class OpeningRunnerTests
         private int _reads;
         private ScreenText? _lastFrame;
         public ScreenText? VaryLastFrame { get; set; }
+        public int PausedFrames { get; set; }
+        public ScreenText? MoveOnFirstClick { get; init; }
+        private bool _moved;
         public List<(ScreenText Screen, Position Position)> Clicks { get; } = [];
 
         public Task<ScreenText> ReadAsync(CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var current = pages[_current];
+            if (PausedFrames > 0)
+            {
+                PausedFrames--;
+                return Task.FromResult(new ScreenText([], "游戏暂停"));
+            }
+            var current = _current == 0 && _moved ? MoveOnFirstClick! : pages[_current];
             if (_current == pages.Length - 1 && VaryLastFrame is not null && _reads++ % 2 != 0)
             {
                 current = VaryLastFrame;
@@ -156,6 +205,11 @@ public sealed class OpeningRunnerTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             Assert.Same(_lastFrame, observedScreen);
+            if (_current == 0 && !_moved && MoveOnFirstClick is not null)
+            {
+                _moved = true;
+                throw new GameFrameChangedException();
+            }
             Assert.True(_current < pages.Length - 1, "The runner clicked the last screen instead of stopping.");
             Clicks.Add((observedScreen, position));
             _current++;

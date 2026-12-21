@@ -30,44 +30,40 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
         _ocr = ocr;
     }
 
-    public static string[] AvailableOcrLanguages() =>
-        OcrEngine.AvailableRecognizerLanguages.Select(language => language.LanguageTag).ToArray();
-
-    public static async Task<WindowsGameScreen> WaitForGameAsync(CancellationToken token)
+    public static WindowsGameScreen Connect()
     {
         var ocr = OcrEngine.TryCreateFromLanguage(new Language("zh-Hans"))
             ?? OcrEngine.TryCreateFromLanguage(new Language("zh-CN"))
             ?? throw new InvalidOperationException("Windows 缺少简体中文 OCR。请安装简体中文语言的光学字符识别组件。");
-        var timer = Stopwatch.StartNew();
-        do
+        IntPtr foreground = Native.GetForegroundWindow();
+        IntPtr window = IntPtr.Zero;
+        foreach (var process in Process.GetProcessesByName("StarRail"))
         {
-            token.ThrowIfCancellationRequested();
-            IntPtr window = Native.GetForegroundWindow();
-            if (window != IntPtr.Zero && Native.GetWindowThreadProcessId(window, out uint pid) != 0)
+            using (process)
             {
-                using var process = TryGetProcess(pid);
-                if (process?.ProcessName.Equals("StarRail", StringComparison.OrdinalIgnoreCase) == true)
+                IntPtr handle = process.MainWindowHandle;
+                if (handle != IntPtr.Zero && (window == IntPtr.Zero || handle == foreground))
                 {
-                    return new WindowsGameScreen(window, ocr);
+                    window = handle;
                 }
             }
-
-            await Task.Delay(200, token);
-        } while (timer.Elapsed < TimeSpan.FromSeconds(12));
-
-        throw new TimeoutException("12 秒内没有检测到前台的《崩坏：星穹铁道》PC 客户端。");
-    }
-
-    private static Process? TryGetProcess(uint pid)
-    {
-        try
-        {
-            return Process.GetProcessById((int)pid);
         }
-        catch (ArgumentException)
+
+        if (window == IntPtr.Zero)
         {
-            return null;
+            throw new InvalidOperationException("没有找到《崩坏：星穹铁道》PC 客户端。打开游戏后再开始。");
         }
+
+        if (Native.IsIconic(window))
+        {
+            Native.ShowWindowAsync(window, 9);
+        }
+        if (foreground != window)
+        {
+            Native.SetForegroundWindow(window);
+        }
+
+        return new WindowsGameScreen(window, ocr);
     }
 
     public async Task<ScreenText> ReadAsync(CancellationToken cancellationToken)
@@ -83,7 +79,10 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        Rectangle bounds = GetActiveClient();
+        if (!TryGetActiveClient(out Rectangle bounds, out string reason))
+        {
+            return new ScreenText([], reason);
+        }
         var capture = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppRgb);
         try
         {
@@ -102,9 +101,9 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
         long capturedAt = Stopwatch.GetTimestamp();
         var recognized = await RecognizeAsync(_ocr, capture, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        if (GetActiveClient() != bounds)
+        if (!TryGetActiveClient(out var currentBounds, out reason) || currentBounds != bounds)
         {
-            throw new InvalidOperationException("识别期间游戏窗口位置或尺寸已改变。");
+            return new ScreenText([], reason.Length > 0 ? reason : "游戏窗口正在移动，等待重新定位。");
         }
 
         _lastBounds = bounds;
@@ -174,11 +173,14 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
     public void Click(ScreenText observedScreen, Position position, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        Rectangle bounds = GetActiveClient();
+        if (!TryGetActiveClient(out Rectangle bounds, out _))
+        {
+            throw new GameFrameChangedException();
+        }
         if (!_canClick || !ReferenceEquals(observedScreen, _lastScreen) || bounds != _lastBounds
             || Stopwatch.GetElapsedTime(_lastRead) > TimeSpan.FromSeconds(4))
         {
-            throw new InvalidOperationException("点击前的窗口或画面已变化，已停止操作。");
+            throw new GameFrameChangedException();
         }
 
         int x = bounds.Left + (int)(bounds.Width * position.X);
@@ -186,7 +188,7 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
         var point = new Native.Point(x, y);
         if (!bounds.Contains(x, y) || Native.GetAncestor(Native.WindowFromPoint(point), 2) != _window)
         {
-            throw new InvalidOperationException("点击位置被其他窗口盖住，已停止操作。");
+            throw new GameFrameChangedException();
         }
 
         if (!Native.SetCursorPos(x, y))
@@ -195,9 +197,10 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        if (Native.GetForegroundWindow() != _window || Native.GetAncestor(Native.WindowFromPoint(point), 2) != _window)
+        if (!TryGetActiveClient(out var checkedBounds, out _) || checkedBounds != bounds
+            || Native.GetAncestor(Native.WindowFromPoint(point), 2) != _window)
         {
-            throw new InvalidOperationException("游戏已失去焦点或被遮挡，已停止操作。");
+            throw new GameFrameChangedException();
         }
 
         uint sent = Native.SendInput(2, [Native.Input.Mouse(0x0002), Native.Input.Mouse(0x0004)], Marshal.SizeOf<Native.Input>());
@@ -228,33 +231,50 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
             FormattableString.Invariant($"[{line.Center.X:F3}, {line.Center.Y:F3}] {line.Text}")) ?? []);
     }
 
-    private Rectangle GetActiveClient()
+    private bool TryGetActiveClient(out Rectangle bounds, out string reason)
     {
+        bounds = default;
+        if (!Native.IsWindow(_window))
+        {
+            throw new InvalidOperationException("游戏窗口已关闭。");
+        }
+
         if (Native.GetForegroundWindow() != _window || Native.IsIconic(_window))
         {
-            throw new InvalidOperationException("游戏已离开前台，已停止操作。");
+            reason = "已暂停 · 游戏回到前台后自动继续。";
+            return false;
+        }
+        if (Native.GetAsyncKeyState(1) < 0)
+        {
+            reason = "已暂停 · 松开鼠标后重新定位。";
+            return false;
         }
 
         var origin = new Native.Point();
         if (!Native.GetClientRect(_window, out var rect) || !Native.ClientToScreen(_window, ref origin)
             || rect.Right < 960 || rect.Bottom < 540)
         {
-            throw new InvalidOperationException("游戏客户区不可用。请用至少 960×540 的窗口或无边框模式。");
+            reason = "已暂停 · 等待至少 960×540 的游戏画面。";
+            return false;
         }
 
-        var bounds = new Rectangle(origin.X, origin.Y, rect.Right, rect.Bottom);
-        if (!System.Windows.Forms.Screen.AllScreens.Any(screen => screen.Bounds.Contains(bounds)))
+        var client = new Rectangle(origin.X, origin.Y, rect.Right, rect.Bottom);
+        if (!System.Windows.Forms.Screen.AllScreens.Any(screen => screen.Bounds.Contains(client)))
         {
-            throw new InvalidOperationException("请将游戏客户区完整放在同一块屏幕上。");
+            reason = "已暂停 · 等待游戏窗口完整移入一块屏幕。";
+            return false;
         }
 
-        double ratio = bounds.Width / (double)bounds.Height;
+        double ratio = client.Width / (double)client.Height;
         if (Math.Abs(ratio - 16.0 / 9) > 0.055)
         {
-            throw new InvalidOperationException("当前页面配置适用于 16:9 游戏画面。请先调整游戏分辨率。");
+            reason = "已暂停 · 等待 16:9 游戏画面。";
+            return false;
         }
 
-        return bounds;
+        bounds = client;
+        reason = "";
+        return true;
     }
 
     public void Dispose() => _lastCapture?.Dispose();
@@ -292,7 +312,10 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
         }
 
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
+        [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
+        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
         [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
         [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window, out Rect rect);
         [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window, ref Point point);

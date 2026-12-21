@@ -30,7 +30,7 @@ public sealed record OpeningSettings
         }
     }
 
-    private static string[] Parse(string? text) => (text ?? "")
+    public static string[] Parse(string? text) => (text ?? "")
         .Split(['\r', '\n', ',', '，', '、', ';', '；'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
         .Where(term => ScreenText.Normalize(term).Length != 0)
         .DistinctBy(ScreenText.Normalize)

@@ -1,7 +1,8 @@
 {
   "entrance": {
     "area": { "left": 0.53, "top": 0.70, "right": 1.0, "bottom": 1.0 },
-    "labels": ["开始货币战争"]
+    "labels": ["开始货币战争"],
+    "ignoreLatinOcrNoise": true
   },
   "standardMode": {
     "area": { "left": 0.52, "top": 0.70, "right": 1.0, "bottom": 1.0 },

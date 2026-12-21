@@ -8,6 +8,8 @@ public interface IGameScreen
     void Click(ScreenText observedScreen, Position position, CancellationToken cancellationToken);
 }
 
+public sealed class GameFrameChangedException : Exception;
+
 public sealed record OpeningResult(int Rounds, bool Matched, string Message);
 
 public sealed class OpeningRunner(
@@ -28,16 +30,16 @@ public sealed class OpeningRunner(
         for (int round = 1; round <= settings.MaxRounds; round++)
         {
             report($"第 {round}/{settings.MaxRounds} 轮");
-            ClickLabel(entrance, profile.Entrance, "开始货币战争", token);
+            await ClickLabelAsync(entrance, profile.Entrance, "开始货币战争", token);
             var mode = await WaitAsync("标准博弈", screen =>
                 screen.Has(profile.StandardMode) || screen.Has(profile.StartMatch), token);
             if (!mode.Has(profile.StartMatch))
             {
-                ClickLabel(mode, profile.StandardMode, "进入标准博弈", token);
+                await ClickLabelAsync(mode, profile.StandardMode, "进入标准博弈", token);
                 mode = await WaitAsync("开始对局", screen => screen.Has(profile.StartMatch), token);
             }
 
-            ClickLabel(mode, profile.StartMatch, "开始对局", token);
+            await ClickLabelAsync(mode, profile.StartMatch, "开始对局", token);
             var modifiers = await WaitAsync("敌人难度 / 局外词条", IsModifierPage, token,
                 screen => Signature(screen.In(profile.ModifierTerms)));
             string[] banned = FindTerms(modifiers, excluded);
@@ -52,7 +54,7 @@ public sealed class OpeningRunner(
                 return Match(round, "已命中局外词条，停在词条页。");
             }
 
-            ClickLabel(modifiers, profile.ModifierNext, "进入投资环境", token);
+            await ClickLabelAsync(modifiers, profile.ModifierNext, "进入投资环境", token, IsModifierPage);
             ScreenText choices = await OpenInvestmentsAsync(token);
             var cards = ReadCards(choices);
             string? target = investments.FirstOrDefault(term => cards.Any(card => card.Any(line =>
@@ -64,7 +66,7 @@ public sealed class OpeningRunner(
             }
 
             report("本轮未命中，开始退出结算。");
-            ChooseSafeCard(choices, cards, "选择普通投资以退出本轮", token);
+            await ChooseSafeCardAsync(choices, cards, "选择普通投资以退出本轮", IsInvestmentChoice, token);
             await FinishInvestmentAsync(token);
             entrance = await ReturnToEntranceAsync(token);
         }
@@ -88,12 +90,13 @@ public sealed class OpeningRunner(
 
             if (!dismissedOverlay && screen.Has(profile.ContinueOverlay))
             {
-                ClickLabel(screen, profile.ContinueOverlay, "继续到投资环境", token);
+                await ClickLabelAsync(screen, profile.ContinueOverlay, "继续到投资环境", token);
                 dismissedOverlay = true;
                 continue;
             }
 
-            ChooseSafeCard(screen, ReadCards(screen), "进入普通投资环境", token);
+            await ChooseSafeCardAsync(screen, ReadCards(screen), "进入普通投资环境",
+                frame => IsInvestmentEntry(frame) && !IsInvestmentChoice(frame), token);
             entryClicks++;
             await Task.Delay(TimeSpan.FromTicks(_pollInterval.Ticks * 3), token);
         }
@@ -105,14 +108,15 @@ public sealed class OpeningRunner(
             frame.Has(profile.Board) || frame.Has(profile.ConfirmInvestment), token);
         if (!screen.Has(profile.Board))
         {
-            ClickLabel(screen, profile.ConfirmInvestment, "确认投资", token);
+            await ClickLabelAsync(screen, profile.ConfirmInvestment, "确认投资", token);
             screen = await WaitAsync("备战页", frame => frame.Has(profile.Board), token);
         }
 
         report("已识别备战页，打开退出确认。");
-        game.Click(screen, profile.ExitBoard, token);
+        await ClickWithRecoveryAsync(screen, profile.ExitBoard, "备战页", frame => frame.Has(profile.Board),
+            _ => profile.ExitBoard, token);
         var dialog = await WaitAsync("放弃并结算", frame => frame.Has(profile.Abandon), token);
-        ClickLabel(dialog, profile.Abandon, "放弃并结算", token);
+        await ClickLabelAsync(dialog, profile.Abandon, "放弃并结算", token);
     }
 
     private async Task<ScreenText> ReturnToEntranceAsync(CancellationToken token)
@@ -135,13 +139,13 @@ public sealed class OpeningRunner(
 
             if (page.Has(profile.SettlementReturn))
             {
-                ClickLabel(page, profile.SettlementReturn, "返回货币战争", token);
+                await ClickLabelAsync(page, profile.SettlementReturn, "返回货币战争", token);
                 clickedReturn = true;
                 continue;
             }
 
             var active = next.Labels.First(label => page.Has(next with { Labels = [label] }));
-            ClickLabel(page, next with { Labels = [active] }, $"结算 · {active}", token);
+            await ClickLabelAsync(page, next with { Labels = [active] }, $"结算 · {active}", token);
             usedLabels.Add(active);
         }
     }
@@ -178,7 +182,8 @@ public sealed class OpeningRunner(
     private static string Signature(IEnumerable<TextLine> lines) =>
         string.Join(",", lines.Select(line => ScreenText.Normalize(line.Text)).Order(StringComparer.Ordinal));
 
-    private void ChooseSafeCard(ScreenText screen, TextLine[][] cards, string reason, CancellationToken token)
+    private async Task ChooseSafeCardAsync(ScreenText screen, TextLine[][] cards, string reason,
+        Func<ScreenText, bool> isSamePage, CancellationToken token)
     {
         foreach (int index in new[] { 1, 0, 2 })
         {
@@ -187,7 +192,11 @@ public sealed class OpeningRunner(
                 ScreenText.Matches(line.Text, term, exact: false))))
             {
                 report($"{reason} · {card[0].Text}");
-                game.Click(screen, card[0].Center, token);
+                string signature = InvestmentSignature(screen);
+                var title = new ButtonLabel(profile.InvestmentCards[index], [card[0].Text]);
+                await ClickWithRecoveryAsync(screen, card[0].Center, reason,
+                    frame => isSamePage(frame) && InvestmentSignature(frame) == signature && frame.Locate(title) is not null,
+                    frame => frame.Locate(title)!.Value, token);
                 return;
             }
         }
@@ -201,10 +210,29 @@ public sealed class OpeningRunner(
         report($"等待{stage}");
         var timer = Stopwatch.StartNew();
         string? previous = null;
+        string? pause = null;
         do
         {
             var screen = await game.ReadAsync(token);
             token.ThrowIfCancellationRequested();
+            if (screen.PauseReason is not null)
+            {
+                timer.Stop();
+                previous = null;
+                if (pause != screen.PauseReason)
+                {
+                    pause = screen.PauseReason;
+                    report(pause);
+                }
+                await Task.Delay(_pollInterval, token);
+                continue;
+            }
+            if (pause is not null)
+            {
+                pause = null;
+                report($"已恢复 · 等待{stage}");
+                timer.Start();
+            }
             if (predicate(screen))
             {
                 if (stableSignature is null)
@@ -226,18 +254,43 @@ public sealed class OpeningRunner(
             }
 
             await Task.Delay(_pollInterval, token);
-        } while (timer.Elapsed < _stageTimeout);
+        } while (pause is not null || timer.Elapsed < _stageTimeout);
 
         throw new TimeoutException($"等待「{stage}」超时，已停止操作。");
     }
 
-    private void ClickLabel(ScreenText screen, ButtonLabel label, string action, CancellationToken token)
+    private async Task ClickLabelAsync(ScreenText screen, ButtonLabel label, string action,
+        CancellationToken token, Func<ScreenText, bool>? context = null)
     {
         Position position = screen.Locate(label)
             ?? throw new InvalidOperationException($"无法唯一定位「{action}」，已停止操作。");
         report(action);
-        game.Click(screen, position, token);
-        // The platform delays its next read after a click; each step still verifies the new page.
+        await ClickWithRecoveryAsync(screen, position, action,
+            frame => (context is null || context(frame)) && frame.Locate(label) is not null,
+            frame => frame.Locate(label)!.Value, token);
+    }
+
+    private async Task ClickWithRecoveryAsync(ScreenText screen, Position position, string stage,
+        Func<ScreenText, bool> stillVisible, Func<ScreenText, Position> locate, CancellationToken token)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                game.Click(screen, position, token);
+                return;
+            }
+            catch (GameFrameChangedException) when (attempt < 8)
+            {
+                await Task.Delay(_pollInterval, token);
+                screen = await WaitAsync($"重新定位「{stage}」", stillVisible, token);
+                position = locate(screen);
+            }
+            catch (GameFrameChangedException)
+            {
+                throw new InvalidOperationException($"连续多次无法重新定位「{stage}」。请检查游戏窗口是否被遮挡。");
+            }
+        }
     }
 
     private OpeningResult Match(int round, string message)

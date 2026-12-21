@@ -12,7 +12,10 @@ public sealed record Area(double Left, double Top, double Right, double Bottom)
         && Top >= 0 && Top < Bottom && Bottom <= 1;
 }
 
-public sealed record ButtonLabel(Area Area, string[] Labels);
+public sealed record ButtonLabel(Area Area, string[] Labels)
+{
+    public bool IgnoreLatinOcrNoise { get; init; }
+}
 
 public sealed record OpeningProfile
 {

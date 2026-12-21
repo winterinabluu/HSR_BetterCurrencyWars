@@ -1,0 +1,175 @@
+using System.IO;
+using System.Net.Http;
+using System.Text.Json;
+using System.Windows;
+using CurrencyWars.Core;
+
+namespace CurrencyWars.App;
+
+public partial class MainWindow
+{
+    private const string CatalogUrl = "https://raw.githubusercontent.com/winterinabluu/HSR_BetterCurrencyWars/main/src/CurrencyWars.App/Profiles/terms.zh-CN.json";
+    private static string CatalogCachePath => Path.Combine(DataDirectory, "terms-cache.json");
+    private static string CatalogPreferencesPath => Path.Combine(DataDirectory, "terms-settings.json");
+    private static readonly HttpClient CatalogHttp = new()
+    {
+        Timeout = TimeSpan.FromSeconds(8),
+        MaxResponseContentBufferSize = 128 * 1024
+    };
+
+    private sealed record CatalogPreferences(bool AutoSync = false, string CustomModifiers = "", string CustomInvestments = "");
+
+    private CatalogPreferences _catalogPreferences = new();
+    private OpeningCatalog _catalog = new(0, [], []);
+    private bool _syncing;
+
+    private void LoadCatalog(OpeningSettings settings)
+    {
+        try
+        {
+            _catalog = OpeningCatalog.Parse(File.ReadAllText(
+                Path.Combine(AppContext.BaseDirectory, "Profiles", "terms.zh-CN.json")));
+            if (File.Exists(CatalogCachePath))
+            {
+                var cached = OpeningCatalog.Parse(File.ReadAllText(CatalogCachePath));
+                if (cached.Revision >= _catalog.Revision)
+                {
+                    _catalog = cached;
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            AppendLog($"读取词条库失败 · {error.Message}");
+        }
+
+        try
+        {
+            if (File.Exists(CatalogPreferencesPath))
+            {
+                _catalogPreferences = JsonSerializer.Deserialize<CatalogPreferences>(
+                    File.ReadAllText(CatalogPreferencesPath)) ?? _catalogPreferences;
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            AppendLog($"读取手动补充失败 · {error.Message}");
+        }
+
+        CustomModifiersBox.Text = _catalogPreferences.CustomModifiers;
+        CustomInvestmentsBox.Text = _catalogPreferences.CustomInvestments;
+        AutoSyncBox.IsChecked = _catalogPreferences.AutoSync;
+        ApplyCatalog(settings);
+    }
+
+    private void ApplyCatalog(OpeningSettings? settings = null)
+    {
+        string[] modifiers = OpeningCatalog.Merge(_catalog.Modifiers, OpeningSettings.Parse(_catalogPreferences.CustomModifiers));
+        string[] investments = OpeningCatalog.Merge(_catalog.Investments, OpeningSettings.Parse(_catalogPreferences.CustomInvestments));
+        RequiredPicker.SetTerms(modifiers, settings is null ? null : OpeningSettings.Parse(settings.RequiredModifiers));
+        ExcludedPicker.SetTerms(modifiers, settings is null ? null : OpeningSettings.Parse(settings.ExcludedModifiers));
+        InvestmentPicker.SetTerms(investments, settings is null ? null : OpeningSettings.Parse(settings.TargetInvestments));
+        CatalogStatus.Text = $"词条库第 {_catalog.Revision} 版 · {modifiers.Length} 个局外词条 · {investments.Length} 个投资环境";
+    }
+
+    private async void SyncNow_Click(object sender, RoutedEventArgs e) => await SyncCatalogAsync();
+
+    private async void AutoSync_Click(object sender, RoutedEventArgs e)
+    {
+        bool enabled = AutoSyncBox.IsChecked == true;
+        if (!SavePreferences(_catalogPreferences with { AutoSync = enabled }))
+        {
+            AutoSyncBox.IsChecked = _catalogPreferences.AutoSync;
+            return;
+        }
+
+        if (enabled)
+        {
+            await SyncCatalogAsync();
+        }
+    }
+
+    private void SaveCustomTerms_Click(object sender, RoutedEventArgs e)
+    {
+        var modifiers = OpeningSettings.Parse(CustomModifiersBox.Text);
+        var investments = OpeningSettings.Parse(CustomInvestmentsBox.Text);
+        if (modifiers.Length > 1000 || investments.Length > 1000
+            || modifiers.Concat(investments).Any(term => term.Length > 80))
+        {
+            CatalogStatus.Text = "每类最多补充 1000 项，每项最多 80 个字符。";
+            return;
+        }
+
+        if (SavePreferences(_catalogPreferences with
+        {
+            CustomModifiers = string.Join("\n", modifiers),
+            CustomInvestments = string.Join("\n", investments)
+        }))
+        {
+            ApplyCatalog();
+        }
+    }
+
+    private bool SavePreferences(CatalogPreferences preferences)
+    {
+        try
+        {
+            WriteLocalFile(CatalogPreferencesPath, JsonSerializer.Serialize(preferences));
+            _catalogPreferences = preferences;
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            CatalogStatus.Text = $"保存词条库设置失败 · {error.Message}";
+            return false;
+        }
+    }
+
+    private async Task SyncCatalogAsync()
+    {
+        if (_syncing)
+        {
+            return;
+        }
+
+        _syncing = true;
+        SyncNowButton.IsEnabled = false;
+        CatalogStatus.Text = "正在同步项目词条库。";
+        try
+        {
+            string json = await CatalogHttp.GetStringAsync(CatalogUrl);
+            if (_closing)
+            {
+                return;
+            }
+
+            var latest = OpeningCatalog.Parse(json);
+            if (latest.Revision < _catalog.Revision)
+            {
+                CatalogStatus.Text = $"当前词条库第 {_catalog.Revision} 版，已保留较新的本地版本。";
+                return;
+            }
+
+            WriteLocalFile(CatalogCachePath, json);
+            _catalog = latest;
+            ApplyCatalog();
+            CatalogStatus.Text = $"同步完成 · {CatalogStatus.Text}";
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or IOException
+            or UnauthorizedAccessException or JsonException)
+        {
+            if (!_closing)
+            {
+                CatalogStatus.Text = $"同步失败，继续使用本地词条库 · {error.Message}";
+            }
+        }
+        finally
+        {
+            _syncing = false;
+            if (!_closing)
+            {
+                SyncNowButton.IsEnabled = true;
+            }
+        }
+    }
+}

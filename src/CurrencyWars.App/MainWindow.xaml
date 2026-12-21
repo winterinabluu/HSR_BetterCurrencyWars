@@ -1,6 +1,7 @@
 <Window x:Class="CurrencyWars.App.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:CurrencyWars.App"
         Title="货币战争 · 开局助手" Width="620" Height="705"
         MinWidth="440" MinHeight="420" WindowStartupLocation="CenterScreen"
         FontFamily="Microsoft YaHei UI" FontSize="14" Background="#F3F5F8" Foreground="#1A2535">
@@ -22,27 +23,42 @@
     <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel Margin="25,22">
             <TextBlock Text="货币战争开局助手" FontSize="25" FontWeight="SemiBold"/>
-            <TextBlock Margin="0,7,0,17" Text="在游戏打开「开始货币战争」入口，启动后切回游戏。"
+            <TextBlock Margin="0,7,0,17" Text="在游戏打开「开始货币战争」入口，工具启动后会尝试激活游戏。"
                        TextWrapping="Wrap" Foreground="#49596D"/>
             <Border Background="White" CornerRadius="10" Padding="16" BorderBrush="#D7DEE8" BorderThickness="1">
                 <StackPanel x:Name="SettingsPanel">
-                    <Label Content="目标词条" Target="{Binding ElementName=RequiredBox}"/>
-                    <TextBox x:Name="RequiredBox" AcceptsReturn="True" TextWrapping="Wrap"
-                             MaxHeight="90" VerticalScrollBarVisibility="Auto"/>
+                    <Label Content="目标词条" Target="{Binding ElementName=RequiredPicker}"/>
+                    <local:TermPicker x:Name="RequiredPicker"/>
                     <CheckBox x:Name="AllBox" Margin="0,7,0,13" Content="目标词条须全部命中"/>
-                    <Label Content="排除词条" Target="{Binding ElementName=ExcludedBox}"/>
-                    <TextBox x:Name="ExcludedBox" AcceptsReturn="True" TextWrapping="Wrap"
-                             MaxHeight="90" VerticalScrollBarVisibility="Auto" Margin="0,0,0,12"/>
-                    <Label Content="目标投资环境" Target="{Binding ElementName=InvestmentBox}"/>
-                    <TextBox x:Name="InvestmentBox" AcceptsReturn="True" TextWrapping="Wrap"
-                             MaxHeight="90" VerticalScrollBarVisibility="Auto"/>
+                    <Label Content="排除词条" Target="{Binding ElementName=ExcludedPicker}"/>
+                    <local:TermPicker x:Name="ExcludedPicker" Margin="0,0,0,12"/>
+                    <Label Content="目标投资环境" Target="{Binding ElementName=InvestmentPicker}"/>
+                    <local:TermPicker x:Name="InvestmentPicker"/>
                     <TextBlock Margin="0,6,0,12" FontSize="12" TextWrapping="Wrap" Foreground="#49596D"
-                               Text="多个名称用逗号或换行分隔。留空的条件不参与筛选。"/>
+                               Text="展开下拉框搜索和勾选，留空的条件不参与筛选。"/>
                     <StackPanel Orientation="Horizontal">
                         <Label Content="最多尝试轮数" Target="{Binding ElementName=RoundLimitBox}"
                                VerticalAlignment="Center" Padding="0" Margin="0,0,10,0"/>
                         <TextBox x:Name="RoundLimitBox" Width="70" MaxLength="3"/>
                     </StackPanel>
+                    <Expander Header="词条库" Margin="0,12,0,0">
+                        <StackPanel Margin="0,8,0,0">
+                            <WrapPanel>
+                                <CheckBox x:Name="AutoSyncBox" Content="启动时自动同步" VerticalAlignment="Center"
+                                          Margin="0,0,13,0" Click="AutoSync_Click"/>
+                                <Button x:Name="SyncNowButton" Content="立即同步" Click="SyncNow_Click"/>
+                            </WrapPanel>
+                            <TextBlock x:Name="CatalogStatus" TextWrapping="Wrap" FontSize="12" Margin="0,6"/>
+                            <Label Content="补充局外词条" Target="{Binding ElementName=CustomModifiersBox}"/>
+                            <TextBox x:Name="CustomModifiersBox" AcceptsReturn="True" TextWrapping="Wrap"
+                                     MaxHeight="70" VerticalScrollBarVisibility="Auto"/>
+                            <Label Content="补充投资环境" Target="{Binding ElementName=CustomInvestmentsBox}" Margin="0,6,0,0"/>
+                            <TextBox x:Name="CustomInvestmentsBox" AcceptsReturn="True" TextWrapping="Wrap"
+                                     MaxHeight="70" VerticalScrollBarVisibility="Auto"/>
+                            <TextBlock Text="每行一个名称，也可以用逗号分隔。" FontSize="12" Margin="0,6"/>
+                            <Button Content="保存手动补充" Click="SaveCustomTerms_Click" HorizontalAlignment="Left"/>
+                        </StackPanel>
+                    </Expander>
                 </StackPanel>
             </Border>
             <WrapPanel Margin="0,14,0,10">

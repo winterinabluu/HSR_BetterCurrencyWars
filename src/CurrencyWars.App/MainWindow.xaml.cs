@@ -25,6 +25,13 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         LoadSettings();
+        Loaded += async (_, _) =>
+        {
+            if (_catalogPreferences.AutoSync)
+            {
+                await SyncCatalogAsync();
+            }
+        };
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -55,9 +62,9 @@ public partial class MainWindow : Window
 
         var settings = new OpeningSettings
         {
-            RequiredModifiers = RequiredBox.Text,
-            ExcludedModifiers = ExcludedBox.Text,
-            TargetInvestments = InvestmentBox.Text,
+            RequiredModifiers = string.Join("\n", RequiredPicker.SelectedTerms),
+            ExcludedModifiers = string.Join("\n", ExcludedPicker.SelectedTerms),
+            TargetInvestments = string.Join("\n", InvestmentPicker.SelectedTerms),
             RequireAllModifiers = AllBox.IsChecked == true,
             MaxRounds = rounds
         };
@@ -96,18 +103,27 @@ public partial class MainWindow : Window
         _run = cancellation;
         SetRunning(true);
         LogBox.Clear();
-        SetStatus("请在 12 秒内切回游戏。");
+        SetStatus("正在激活游戏窗口。");
 
         WindowsGameScreen? game = null;
         try
         {
             OpeningProfile? profile = settings is null ? null : OpeningProfile.Load(
                 Path.Combine(AppContext.BaseDirectory, "Profiles", "opening.zh-CN.json"));
-            game = await WindowsGameScreen.WaitForGameAsync(cancellation.Token);
+            game = WindowsGameScreen.Connect();
             await Task.Delay(500, cancellation.Token);
             if (settings is null)
             {
-                await game.ReadAsync(cancellation.Token);
+                string? pause = null;
+                while ((await game.ReadAsync(cancellation.Token)).PauseReason is { } reason)
+                {
+                    if (reason != pause)
+                    {
+                        SetStatus(reason);
+                        pause = reason;
+                    }
+                    await Task.Delay(350, cancellation.Token);
+                }
                 game.SaveDiagnostics(DiagnosticDirectory);
                 SetStatus("诊断截图和 OCR 文字已保存。");
                 return;
@@ -238,21 +254,22 @@ public partial class MainWindow : Window
             SetStatus($"读取上次的筛选条件失败 · {error.Message}");
         }
 
-        RequiredBox.Text = settings.RequiredModifiers;
-        ExcludedBox.Text = settings.ExcludedModifiers;
-        InvestmentBox.Text = settings.TargetInvestments;
+        LoadCatalog(settings);
         AllBox.IsChecked = settings.RequireAllModifiers;
         RoundLimitBox.Text = settings.MaxRounds.ToString();
     }
 
-    private static void SaveSettings(OpeningSettings settings)
+    private static void SaveSettings(OpeningSettings settings) =>
+        WriteLocalFile(SettingsPath, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }));
+
+    private static void WriteLocalFile(string path, string content)
     {
         Directory.CreateDirectory(DataDirectory);
-        string stagingPath = Path.Combine(DataDirectory, $"settings-{Guid.NewGuid():N}.tmp");
+        string stagingPath = Path.Combine(DataDirectory, $"{Guid.NewGuid():N}.tmp");
         try
         {
-            File.WriteAllText(stagingPath, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }));
-            File.Move(stagingPath, SettingsPath, overwrite: true);
+            File.WriteAllText(stagingPath, content);
+            File.Move(stagingPath, path, overwrite: true);
         }
         finally
         {
