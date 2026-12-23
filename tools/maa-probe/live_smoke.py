@@ -1,0 +1,499 @@
+"""Foreground MaaFramework controller smoke test against local reference frames."""
+
+import argparse
+import ctypes as ct
+from ctypes import wintypes as win
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+import unicodedata
+from uuid import uuid4
+
+import numpy as np
+from PIL import Image, ImageOps
+
+import probe
+
+
+SIZE = (1600, 900)
+# Each pair covers two independent, static parts of a known page.
+ANCHORS = {
+    "home": ((45, 100, 211, 137), (1215, 793, 1431, 829)),
+    "mode": ((77, 173, 181, 204), (1301, 789, 1427, 815)),
+    "difficulty": ((88, 57, 165, 77), (1365, 795, 1453, 818)),
+    "modifiers": ((401, 150, 567, 182), (1127, 808, 1200, 834)),
+    "route": ((345, 273, 396, 297), (726, 791, 872, 815)),
+    "investment": ((746, 69, 851, 99), (1393, 70, 1440, 99)),
+    "board_overlay": ((614, 388, 707, 418), (728, 574, 875, 602)),
+    "board": ((29, 36, 65, 72), (355, 27, 427, 49), (1333, 808, 1376, 832)),
+    "abandon": ((621, 271, 680, 301), (590, 606, 695, 633)),
+    "failed": ((688, 168, 909, 222), (768, 734, 835, 760)),
+    "details": ((374, 151, 492, 181), (765, 737, 835, 762)),
+    "return": ((636, 159, 696, 181), (735, 737, 866, 762)),
+}
+
+STEPS = (
+    ("home", (1323, 809), ("mode",), 8),
+    ("mode", (1365, 801), ("difficulty",), 10),
+    ("difficulty", (1410, 806), ("modifiers",), 65),
+    ("modifiers", (1163, 820), ("route",), 15),
+    ("route", (800, 802), ("investment",), 20),
+)
+EXIT_STEPS = (
+    ("board_overlay", (800, 588), ("board",), 10),
+    ("board", (46, 54), ("abandon",), 8),
+    ("abandon", (626, 620), ("failed",), 35),
+    ("failed", (800, 748), ("details",), 12),
+    ("details", (800, 750), ("return",), 12),
+    ("return", (800, 750), ("home",), 20),
+)
+CARD_POINTS = ((365, 327), (800, 327), (1234, 327))
+TITLES = tuple((x - 76, 316, x + 76, 338) for x, _ in CARD_POINTS)
+BADGE_CENTERS = (532, 966, 1400)
+KEY_STATE = probe.native(probe.user, "GetAsyncKeyState", ct.c_short, ct.c_int)
+
+
+def patch(image, box):
+    return np.asarray(image.crop(box).convert("L"), dtype=np.int16)
+
+
+def difference(image, box, sample):
+    return float(np.abs(patch(image, box) - patch(sample, box)).mean())
+
+
+def investment_key(text):
+    return "".join(char.upper() for char in unicodedata.normalize("NFKC", text)
+                   if char.isalpha() or char.isdecimal())
+
+
+def catalog_targets(catalog, requested):
+    names = json.loads(catalog.read_text(encoding="utf-8-sig"))["investments"]
+    entries = {investment_key(term): term for term in names}
+    unknown = [term for term in requested if investment_key(term) not in entries]
+    if unknown:
+        raise ValueError(f"目标投资不在词库中：{'、'.join(unknown)}")
+    return {entries[investment_key(term)] for term in requested}
+
+
+def has_unseen_badge(image, index):
+    x = BADGE_CENTERS[index]
+    crop = image.crop((x - 16, 177, x + 16, 209)).convert("RGB")
+    red, green, blue = np.asarray(crop, dtype=np.int16).transpose(2, 0, 1)
+    gold = (red >= 170) & (green >= 110) & (red >= green) & (green >= blue + 32)
+    dark = (red < 100) & (green < 85) & (blue < 75)
+    # The badge has a gold rim and a gold book on a dark disk.
+    rim = (gold[:7], gold[-7:], gold[:, :7], gold[:, -7:])
+    return all(edge.sum() >= 12 for edge in rim) and gold[9:23, 9:23].sum() >= 90 and dark.sum() >= 220
+
+
+def exit_card_choice(cards, image, special):
+    ordinary = [i for i, name in enumerate(cards) if investment_key(name) not in special]
+    for index in ordinary:
+        if has_unseen_badge(image, index):
+            return index, True
+    return (ordinary[0], False) if ordinary else (None, False)
+
+
+class Run:
+    def __init__(self, hwnd, pid, samples, ordinary_titles, root, capture_method=probe.CAPTURE_METHOD):
+        self.hwnd = hwnd
+        self.pid = pid
+        self.samples = samples
+        self.ordinary_titles = ordinary_titles
+        self.root = root
+        self.round = 1
+        self.input_count = 0
+        self.completed_rounds = 0
+        self.controller = probe.Win32Controller(hwnd, capture_method, probe.INPUT_METHOD, probe.INPUT_METHOD)
+        if not self.controller.set_screenshot_use_raw_size(True) or not self.controller.post_connection().wait().succeeded:
+            raise RuntimeError("无法以原始尺寸绑定 MaaFramework 控制器。")
+
+    def event(self, event, **fields):
+        row = {"time": datetime.now().astimezone().isoformat(), "round": self.round, "event": event, **fields}
+        with (self.root / "events.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def live_frame(self):
+        if KEY_STATE(0x77):  # F8
+            raise RuntimeError("F8 已停止试跑。")
+        geometry = probe.client_geometry(self.hwnd, self.pid)
+        job = self.controller.post_screencap().wait()
+        if not job.succeeded or geometry != probe.client_geometry(self.hwnd, self.pid):
+            raise RuntimeError("截图失败或窗口位置发生变化。")
+        pixels = job.get()
+        width, height = geometry["size"]
+        if pixels.shape[:2] != (height, width) or int(pixels.max()) < 8:
+            raise RuntimeError("截图尺寸与客户区不一致或截图为黑帧。")
+        content_height = round(width * SIZE[1] / SIZE[0])
+        top = (height - content_height) // 2
+        if top < 0 or height - content_height > height * 0.15:
+            raise RuntimeError("客户区比例与参考画面不一致。")
+        if top and (pixels[:top].max() > 10 or pixels[top + content_height:].max() > 10):
+            raise RuntimeError("当前是非 16:9 的有效画面，请使用 16:9 游戏窗口再试。")
+        geometry["content"] = (top, width, content_height)
+        image = Image.fromarray(pixels[top:top + content_height, :, ::-1])
+        return image.resize(SIZE, Image.Resampling.LANCZOS), geometry
+
+    def matches(self, image, page):
+        if page == "confirm_ready":
+            return (self.matches(image, "investment")
+                    and patch(image, (795, 816, 805, 826)).mean() > 145)
+        if page == "board":
+            if self.matches(image, "board_overlay"):
+                return False
+        if page in ("failed", "details", "return"):
+            anchor, button = ANCHORS[page]
+            sample = self.samples[page]
+            expected = patch(sample, button) < 90
+            actual = patch(image, button) < 90
+            return (difference(image, anchor, sample) <= 24
+                    and expected.any()
+                    and (expected & actual).sum() >= 0.78 * (expected | actual).sum())
+        return all(difference(image, box, self.samples[page]) <= 24 for box in ANCHORS[page])
+
+    def observe(self, pages, seconds):
+        end = time.monotonic() + seconds
+        previous = None
+        while time.monotonic() < end:
+            image, geometry = self.live_frame()
+            matches = [page for page in pages if self.matches(image, page)]
+            current = matches[0] if len(matches) == 1 else None
+            if current is not None and current == previous:
+                self.event("recognized", page=current)
+                return current, image, geometry
+            previous = current
+            time.sleep(0.25)
+        image.save(self.root / "timeout.png")
+        raise RuntimeError(f"等待 {', '.join(pages)} 超时。")
+
+    def settle(self, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.live_frame()
+            time.sleep(0.25)
+
+    def advance(self, page, point, next_pages, seconds, verify=None):
+        _, image, geometry = self.observe((page,), 5)
+        if verify is not None and not verify(image):
+            raise RuntimeError("点击前投资卡发生变化。")
+        action = self.input_count + 1
+        image.save(self.root / f"{action:02d}-{page}-before.png")
+        x, y = point
+        top, width, height = geometry.pop("content")
+        x, y = round(x * width / SIZE[0]), top + round(y * height / SIZE[1])
+        origin = geometry["origin"]
+        hit = probe.window_from_point(win.POINT(origin[0] + x, origin[1] + y))
+        if (KEY_STATE(0x77) or KEY_STATE(1) < 0 or KEY_STATE(2) < 0
+                or not hit or probe.root_window(hit, 2) != self.hwnd
+                or geometry != probe.client_geometry(self.hwnd, self.pid)):
+            raise RuntimeError("鼠标正在操作，或点击前窗口、点位发生变化。")
+        self.input_count = action
+        accepted = self.controller.post_click(x, y).wait().succeeded
+        self.event("input_result", action=action, page=page, point=(x, y), accepted=accepted)
+        if not accepted:
+            raise RuntimeError("MaaFramework 点击失败。")
+        time.sleep(0.2)
+        next_page, after, _ = self.observe(next_pages, seconds)
+        after.save(self.root / f"{action:02d}-{next_page}-after.png")
+        self.event("page_confirmed", action=action, previous=page, page=next_page)
+        return next_page
+
+    def stop_on_modifier_hit(self, ocr, catalog, target):
+        if target and target not in json.loads(catalog.read_text(encoding="utf-8-sig"))["modifiers"]:
+            raise ValueError("指定的目标词缀不在词库中。")
+        start, _, _ = self.observe(("home", "mode", "difficulty", "modifiers"), 6)
+        for step in STEPS[:3]:
+            if step[0] == start:
+                start = self.advance(*step)
+        self.settle(8)
+        previous = []
+        for index in range(1, 6):
+            _, image, _ = self.observe(("modifiers",), 6)
+            image.save(self.root / f"modifiers-{index}.png")
+            strip = self.root / f"modifier-strip-{index}.png"
+            image.crop((250, 795, 900, 845)).resize((1950, 150), Image.Resampling.LANCZOS).save(strip)
+            read = subprocess.run(["dotnet", str(ocr), str(strip), str(catalog)],
+                                  check=True, capture_output=True, encoding="utf-8", timeout=25)
+            result = json.loads(read.stdout)
+            self.event("modifier_ocr", frame=index, **result)
+            matched = sorted(result["matched"])
+            if matched and matched == previous and (not target or target in matched):
+                self.event("matched_stop", matched=matched, target=target, inputs=self.input_count)
+                return
+            previous = matched
+        raise RuntimeError("五次 OCR 内未获得连续两帧一致的目标命中，已停在词条页。")
+
+    def recognize_investments(self, ocr, catalog, image, label):
+        strip = self.root / f"{label}-titles.png"
+        image.crop((180, 309, 1420, 341)).resize((2480, 64), Image.Resampling.LANCZOS).save(strip)
+        result = self.investment_ocr(ocr, catalog, strip)
+        if len(result["raw"]) != len(TITLES) or len(result["matched"]) == len(TITLES):
+            return result
+
+        known = {investment_key(name): name for name in result["matched"]}
+        cards = []
+        for index, (line, (x, _)) in enumerate(zip(result["raw"], CARD_POINTS)):
+            name = known.get(investment_key(line))
+            if name is None:
+                crop = ImageOps.autocontrast(image.crop((x - 60, 313, x + 62, 340)).convert("L"))
+                detail = self.root / f"{label}-title-{index}.png"
+                crop.resize((crop.width * 3, crop.height * 3), Image.Resampling.LANCZOS).save(detail)
+                retried = self.investment_ocr(ocr, catalog, detail)
+                if len(retried["raw"]) == 1 and len(retried["matched"]) == 1:
+                    name = retried["matched"][0]
+                    result["raw"][index] = retried["raw"][0]
+            if name is not None:
+                cards.append(name)
+        result["matched"] = cards
+        return result
+
+    def investment_ocr(self, ocr, catalog, strip):
+        read = subprocess.run(["dotnet", str(ocr), str(strip), str(catalog), "investments"],
+                              check=True, capture_output=True, encoding="utf-8", timeout=25)
+        return json.loads(read.stdout)
+
+    def read_investments(self, ocr, catalog, stage):
+        previous = []
+        for attempt in range(1, 6):
+            _, image, _ = self.observe(("investment",), 6)
+            image.save(self.root / f"{stage}-{attempt}.png")
+            result = self.recognize_investments(ocr, catalog, image, f"{stage}-{attempt}")
+            self.event("investment_ocr", phase=stage, frame=attempt, **result)
+            names = [investment_key(line) for line in result["raw"]]
+            if names == previous and len(names) == 3 and all(names):
+                return result
+            previous = names
+        raise RuntimeError("投资卡标题 OCR 未能连续两次稳定读出三张卡。")
+
+    def refresh_investments(self, ocr, catalog, targets):
+        start, _, _ = self.observe(("home", "mode", "difficulty", "modifiers", "route", "investment"), 6)
+        for step in STEPS[:3]:
+            if step[0] == start:
+                start = self.advance(*step)
+        if start == "modifiers":
+            self.settle(8)
+            start = self.advance(*STEPS[3])
+        if start == "route":
+            self.advance(*STEPS[4])
+        before = self.read_investments(ocr, catalog, "before_refresh")
+        hits = [term for term in before["matched"] if term in targets]
+        if hits:
+            return self.investment_outcome("matched", hits, before["matched"], refreshed=False)
+        if len(before["matched"]) != 3:
+            return self.investment_outcome("unknown", [], before["matched"], refreshed=False)
+        if self.read_refresh_count(ocr, catalog, "before_refresh") == 0:
+            return self.investment_outcome("miss", [], before["matched"], refreshed=False)
+
+        def verify_refresh(image):
+            if self.matches(image, "confirm_ready"):
+                raise RuntimeError("投资页已有选中的卡，已停止刷新。")
+            current = self.recognize_investments(ocr, catalog, image, "refresh-click")
+            if current["matched"] != before["matched"] or self.read_refresh_count(ocr, catalog, "refresh_click", image) != 1:
+                raise RuntimeError("点击前投资卡或剩余刷新次数已变化，已停在投资页。")
+            return True
+
+        self.advance("investment", (560, 820), ("investment",), 12,
+                     verify=verify_refresh)
+        self.settle(2)
+        after = self.read_investments(ocr, catalog, "after_refresh")
+        if self.read_refresh_count(ocr, catalog, "after_refresh") != 0:
+            raise RuntimeError("未确认刷新次数已用尽，已停在投资页。")
+        hits = [term for term in after["matched"] if term in targets]
+        outcome = "matched" if hits else "miss" if len(after["matched"]) == 3 else "unknown"
+        return self.investment_outcome(outcome, hits, after["matched"], refreshed=True)
+
+    def investment_outcome(self, outcome, hits, cards, refreshed):
+        result = {"outcome": outcome, "matched": hits, "cards": cards, "refreshed": refreshed}
+        self.event("investment_result", **result, inputs=self.input_count)
+        return result
+
+    def read_refresh_count(self, ocr, catalog, phase, image=None):
+        if image is None:
+            _, image, _ = self.observe(("investment",), 5)
+        strip = self.root / f"refresh-count-{phase}.png"
+        image.crop((580, 800, 714, 841)).resize((536, 164), Image.Resampling.LANCZOS).save(strip)
+        read = subprocess.run(["dotnet", str(ocr), str(strip), str(catalog), "investments"],
+                              check=True, capture_output=True, encoding="utf-8", timeout=25)
+        raw = json.loads(read.stdout)["raw"]
+        count = re.search(r"剩[余餘]次数([01])$", "".join(char for line in raw for char in line if char.isalnum()))
+        self.event("refresh_count_ocr", raw=raw, phase=phase)
+        if not count:
+            raise RuntimeError("无法确认投资页剩余刷新次数，已停在投资页。")
+        return int(count[1])
+
+    def reroll(self, count, resume):
+        start, _, _ = self.observe((resume,) if resume else ("home", "mode"), 5)
+        for current in range(1, count + 1):
+            self.round = current
+            start_index = next((i for i, step in enumerate(STEPS) if step[0] == start), len(STEPS)) if current == 1 else 0
+            for step in STEPS[start_index:]:
+                if step[0] == "modifiers" and start_index < 3:
+                    # The title and Next can render before the encounter animation releases input.
+                    self.settle(8)
+                self.advance(*step)
+            if current == 1 and any(step[0] == start for step in EXIT_STEPS):
+                next_page = start
+            else:
+                next_page = self.finish_investment()
+            self.return_home(next_page)
+
+    def reroll_investments(self, ocr, catalog, targets, count, special):
+        for current in range(1, count + 1):
+            self.round = current
+            result = self.refresh_investments(ocr, catalog, targets)
+            if result["outcome"] != "miss":
+                return result
+
+            cards = result["cards"]
+            _, image, _ = self.observe(("investment",), 5)
+            index, unseen = exit_card_choice(cards, image, special)
+            if index is None:
+                self.event("investment_exit_blocked", cards=cards, reason="no_ordinary_card")
+                return {**result, "outcome": "unknown", "reason": "no_ordinary_card"}
+
+            def verify_card(image):
+                if self.matches(image, "confirm_ready"):
+                    return False
+                current = self.recognize_investments(ocr, catalog, image, "exit-card-click")
+                return current["matched"] == cards and exit_card_choice(cards, image, special)[0] == index
+
+            self.event("investment_exit_card", name=cards[index], index=index, unseen_badge=unseen)
+            self.return_home(self.confirm_investment(index, verify_card))
+        return result
+
+    def return_home(self, page):
+        exit_index = next(i for i, step in enumerate(EXIT_STEPS) if step[0] == page)
+        for step in EXIT_STEPS[exit_index:]:
+            self.advance(*step)
+            if step[0] == "board_overlay":
+                self.settle(2)
+        self.completed_rounds += 1
+
+    def finish_investment(self):
+        _, image, _ = self.observe(("investment",), 5)
+        ordinary = [i for i, box in enumerate(TITLES) if self.ordinary_card(image, box)]
+        if not ordinary:
+            image.save(self.root / "unknown-investments.png")
+            raise RuntimeError("当前投资卡未命中已采样的普通卡，停在投资页。")
+        index = ordinary[0]
+        return self.confirm_investment(index, lambda frame: self.ordinary_card(frame, TITLES[index]))
+
+    def confirm_investment(self, index, verify):
+        self.advance("investment", CARD_POINTS[index], ("confirm_ready",), 8, verify=verify)
+        self.advance("confirm_ready", (900, 821), ("board_overlay", "board"), 20)
+        self.settle(3)
+        page, _, _ = self.observe(("board_overlay", "board"), 5)
+        return page
+
+    def ordinary_card(self, image, box):
+        title = patch(image, box) > 205
+        if not title.any():
+            return False
+        for reference in self.ordinary_titles:
+            for shift in range(-3, 4):
+                aligned = np.roll(reference, shift, axis=1)
+                if (title & aligned).sum() >= 0.85 * (title | aligned).sum():
+                    return True
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("samples", type=Path, help="Local JSON mapping of page names to full-size sample images")
+    parser.add_argument("--rounds", type=int, choices=(1, 2), help="Set reroll round limit; without targets, force misses for diagnostics")
+    parser.add_argument("--resume", choices=("modifiers", "route", "investment", *(step[0] for step in EXIT_STEPS)),
+                        help="Resume a reroll test from a verified checkpoint")
+    parser.add_argument("--frame-pool", action="store_true")
+    parser.add_argument("--modifier-ocr", type=Path, help="OCR probe DLL; stop on a repeatable hit from the opening catalog")
+    parser.add_argument("--target-modifier", help="Require this exact catalog entry in both OCR frames")
+    parser.add_argument("--investment-ocr", type=Path, help="Check specified investments, refreshing once on a confirmed miss")
+    parser.add_argument("--target-investment", action="append", help="Catalog target, repeat to match any of several names")
+    parser.add_argument("--catalog", type=Path, default=Path("src/CurrencyWars.App/Profiles/terms.zh-CN.json"))
+    args = parser.parse_args()
+    if args.modifier_ocr and (args.rounds or args.resume):
+        parser.error("--modifier-ocr is a stop-at-modifiers run")
+    if args.target_modifier and not args.modifier_ocr:
+        parser.error("--target-modifier requires --modifier-ocr")
+    if args.investment_ocr and (args.modifier_ocr or args.resume):
+        parser.error("--investment-ocr cannot be combined with modifier diagnostics or --resume")
+    if bool(args.investment_ocr) != bool(args.target_investment):
+        parser.error("--investment-ocr and --target-investment must be used together")
+    if args.resume and not args.rounds:
+        parser.error("--resume requires --rounds")
+    root = Path(os.environ["LOCALAPPDATA"]) / "BetterCurrencyWars" / "maa-probe" / uuid4().hex
+    root.mkdir(parents=True)
+    result = {"directory": str(root), "status": "failed"}
+    run = None
+    try:
+        targets = catalog_targets(args.catalog, args.target_investment) if args.investment_ocr else set()
+        special = set()
+        if args.investment_ocr and args.rounds:
+            config = Path(__file__).resolve().parents[2] / "src/CurrencyWars.App/Profiles/opening.zh-CN.json"
+            special = {investment_key(term)
+                       for term in json.loads(config.read_text(encoding="utf-8-sig"))["specialInvestments"]}
+            if not special or "" in special:
+                raise ValueError("页面配置的特殊投资名称无效。")
+        sources = json.loads(args.samples.read_text(encoding="utf-8-sig"))
+        if args.rounds:
+            pages = ANCHORS
+        elif args.investment_ocr:
+            pages = ("home", "mode", "difficulty", "modifiers", "route", "investment")
+        elif args.modifier_ocr:
+            pages = ("home", "mode", "difficulty", "modifiers")
+        else:
+            pages = ("home", "mode")
+        samples = {}
+        for page in pages:
+            with Image.open(sources[page]) as sample:
+                if sample.size != SIZE:
+                    raise RuntimeError(f"{page} 参考帧必须是 1600×900。")
+                samples[page] = sample.convert("RGB")
+        if probe.Library.version().removeprefix("v") != probe.MAA_VERSION or not probe.set_dpi_context(-4):
+            raise RuntimeError("MaaFramework 版本或 DPI 初始化失败。")
+        windows = probe.star_rail_windows()
+        if len(windows) != 1:
+            raise RuntimeError("需要有且仅有一个可见的 StarRail 窗口。")
+        hwnd, window = next(iter(windows.items()))
+        probe.activate_game(hwnd, window["pid"])
+        ordinary_titles = []
+        if args.rounds and not args.investment_ocr:
+            ordinary_titles.extend(patch(samples["investment"], box) > 205 for box in TITLES)
+            for extra in sources.get("ordinaryInvestments", []):
+                index = extra["cardIndex"]
+                if not isinstance(index, int) or not 0 <= index < len(TITLES):
+                    raise ValueError("ordinaryInvestments 的 cardIndex 必须是 0、1 或 2。")
+                with Image.open(extra["image"]) as sample:
+                    if sample.size != SIZE:
+                        raise ValueError("普通投资参考帧必须是 1600×900。")
+                    ordinary_titles.append(patch(sample, TITLES[index]) > 205)
+        capture_method = probe.MaaWin32ScreencapMethodEnum.FramePool if args.frame_pool else probe.CAPTURE_METHOD
+        run = Run(hwnd, window["pid"], samples, ordinary_titles, root, capture_method)
+        run.event("screenshot_backend", method=capture_method.name)
+        if args.investment_ocr:
+            run.event("investment_targets", targets=sorted(targets))
+            if args.rounds:
+                result["investment"] = run.reroll_investments(args.investment_ocr, args.catalog,
+                                                             targets, args.rounds, special)
+            else:
+                result["investment"] = run.refresh_investments(args.investment_ocr, args.catalog, targets)
+        elif args.modifier_ocr:
+            run.stop_on_modifier_hit(args.modifier_ocr, args.catalog, args.target_modifier)
+        elif args.rounds:
+            run.reroll(args.rounds, args.resume)
+        else:
+            run.advance(*STEPS[0])
+        result["status"] = "ok"
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        result["error"] = str(error)
+    if run:
+        result.update(inputCount=run.input_count, completedRounds=run.completed_rounds)
+    print(json.dumps(result, ensure_ascii=False))
+    return int(result["status"] != "ok")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
