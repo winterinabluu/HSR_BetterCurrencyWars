@@ -53,6 +53,8 @@ EXIT_STEPS = (
 )
 CARD_POINTS = ((365, 327), (800, 327), (1234, 327))
 TITLES = tuple((x - 76, 316, x + 76, 338) for x, _ in CARD_POINTS)
+MODIFIER_SLOTS = 4
+MODIFIER_ICON_PREFIXES = ("之", "會")
 BADGE_CENTERS = (532, 966, 1400)
 KEY_STATE = probe.native(probe.user, "GetAsyncKeyState", ct.c_short, ct.c_int)
 
@@ -65,18 +67,33 @@ def difference(image, box, sample):
     return float(np.abs(patch(image, box) - patch(sample, box)).mean())
 
 
-def investment_key(text):
+def term_key(text):
     return "".join(char.upper() for char in unicodedata.normalize("NFKC", text)
                    if char.isalpha() or char.isdecimal())
 
 
-def catalog_targets(catalog, requested):
-    names = json.loads(catalog.read_text(encoding="utf-8-sig"))["investments"]
-    entries = {investment_key(term): term for term in names}
-    unknown = [term for term in requested if investment_key(term) not in entries]
+def catalog_targets(names, requested, label):
+    entries = {term_key(term): term for term in names}
+    unknown = [term for term in requested if term_key(term) not in entries]
     if unknown:
-        raise ValueError(f"目标投资不在词库中：{'、'.join(unknown)}")
-    return {entries[investment_key(term)] for term in requested}
+        raise ValueError(f"{label}不在词库中：{'、'.join(unknown)}")
+    return {entries[term_key(term)] for term in requested}
+
+
+def confirmed_modifiers(raw, names):
+    # The OCR strip includes icons that have been read as leading characters.
+    if len(raw) != MODIFIER_SLOTS:
+        return None
+    found = []
+    for line in raw:
+        key = term_key(line)
+        candidates = {names[candidate] for candidate in (
+            key, key[1:] if key.startswith(MODIFIER_ICON_PREFIXES) else key
+        ) if candidate in names}
+        if len(candidates) != 1:
+            return None
+        found.append(candidates.pop())
+    return tuple(sorted(found))
 
 
 def has_unseen_badge(image, index):
@@ -91,7 +108,7 @@ def has_unseen_badge(image, index):
 
 
 def exit_card_choice(cards, image, special):
-    ordinary = [i for i, name in enumerate(cards) if investment_key(name) not in special]
+    ordinary = [i for i, name in enumerate(cards) if term_key(name) not in special]
     for index in ordinary:
         if has_unseen_badge(image, index):
             return index, True
@@ -179,7 +196,7 @@ class Run:
     def advance(self, page, point, next_pages, seconds, verify=None):
         _, image, geometry = self.observe((page,), 5)
         if verify is not None and not verify(image):
-            raise RuntimeError("点击前投资卡发生变化。")
+            raise RuntimeError("点击前页面内容发生变化，已停在当前页面。")
         action = self.input_count + 1
         image.save(self.root / f"{action:02d}-{page}-before.png")
         x, y = point
@@ -213,19 +230,34 @@ class Run:
         previous = []
         for index in range(1, 6):
             _, image, _ = self.observe(("modifiers",), 6)
-            image.save(self.root / f"modifiers-{index}.png")
-            strip = self.root / f"modifier-strip-{index}.png"
-            image.crop((250, 795, 900, 845)).resize((1950, 150), Image.Resampling.LANCZOS).save(strip)
-            read = subprocess.run(["dotnet", str(ocr), str(strip), str(catalog)],
-                                  check=True, capture_output=True, encoding="utf-8", timeout=25)
-            result = json.loads(read.stdout)
-            self.event("modifier_ocr", frame=index, **result)
+            result = self.modifier_ocr(ocr, catalog, image, str(index))
             matched = sorted(result["matched"])
             if matched and matched == previous and (not target or target in matched):
                 self.event("matched_stop", matched=matched, target=target, inputs=self.input_count)
                 return
             previous = matched
         raise RuntimeError("五次 OCR 内未获得连续两帧一致的目标命中，已停在词条页。")
+
+    def modifier_ocr(self, ocr, catalog, image, frame):
+        image.save(self.root / f"modifiers-{frame}.png")
+        strip = self.root / f"modifier-strip-{frame}.png"
+        image.crop((250, 795, 900, 845)).resize((1950, 150), Image.Resampling.LANCZOS).save(strip)
+        read = subprocess.run(["dotnet", str(ocr), str(strip), str(catalog)],
+                              check=True, capture_output=True, encoding="utf-8", timeout=25)
+        result = json.loads(read.stdout)
+        self.event("modifier_ocr", frame=frame, **result)
+        return result
+
+    def read_modifiers(self, ocr, catalog, names):
+        previous = None
+        for attempt in range(1, 6):
+            _, image, _ = self.observe(("modifiers",), 6)
+            result = self.modifier_ocr(ocr, catalog, image, f"{self.round}-{attempt}")
+            current = confirmed_modifiers(result["raw"], names)
+            if current is not None and current == previous:
+                return current
+            previous = current
+        return None
 
     def recognize_investments(self, ocr, catalog, image, label):
         strip = self.root / f"{label}-titles.png"
@@ -234,10 +266,10 @@ class Run:
         if len(result["raw"]) != len(TITLES) or len(result["matched"]) == len(TITLES):
             return result
 
-        known = {investment_key(name): name for name in result["matched"]}
+        known = {term_key(name): name for name in result["matched"]}
         cards = []
         for index, (line, (x, _)) in enumerate(zip(result["raw"], CARD_POINTS)):
-            name = known.get(investment_key(line))
+            name = known.get(term_key(line))
             if name is None:
                 crop = ImageOps.autocontrast(image.crop((x - 60, 313, x + 62, 340)).convert("L"))
                 detail = self.root / f"{label}-title-{index}.png"
@@ -256,17 +288,19 @@ class Run:
                               check=True, capture_output=True, encoding="utf-8", timeout=25)
         return json.loads(read.stdout)
 
-    def read_investments(self, ocr, catalog, stage):
+    def read_investments(self, ocr, catalog, stage, *, allow_unstable=False):
         previous = []
         for attempt in range(1, 6):
             _, image, _ = self.observe(("investment",), 6)
             image.save(self.root / f"{stage}-{attempt}.png")
             result = self.recognize_investments(ocr, catalog, image, f"{stage}-{attempt}")
             self.event("investment_ocr", phase=stage, frame=attempt, **result)
-            names = [investment_key(line) for line in result["raw"]]
+            names = [term_key(line) for line in result["raw"]]
             if names == previous and len(names) == 3 and all(names):
                 return result
             previous = names
+        if allow_unstable:
+            return None
         raise RuntimeError("投资卡标题 OCR 未能连续两次稳定读出三张卡。")
 
     def refresh_investments(self, ocr, catalog, targets):
@@ -279,7 +313,13 @@ class Run:
             start = self.advance(*STEPS[3])
         if start == "route":
             self.advance(*STEPS[4])
-        before = self.read_investments(ocr, catalog, "before_refresh")
+        return self.check_investments(ocr, catalog, targets, allow_unstable=False)
+
+    def check_investments(self, ocr, catalog, targets, *, allow_unstable=True):
+        before = self.read_investments(ocr, catalog, f"round-{self.round}-before_refresh",
+                                       allow_unstable=allow_unstable)
+        if before is None:
+            return self.investment_outcome("unknown", [], [], refreshed=False)
         hits = [term for term in before["matched"] if term in targets]
         if hits:
             return self.investment_outcome("matched", hits, before["matched"], refreshed=False)
@@ -291,7 +331,7 @@ class Run:
         def verify_refresh(image):
             if self.matches(image, "confirm_ready"):
                 raise RuntimeError("投资页已有选中的卡，已停止刷新。")
-            current = self.recognize_investments(ocr, catalog, image, "refresh-click")
+            current = self.recognize_investments(ocr, catalog, image, f"round-{self.round}-refresh-click")
             if current["matched"] != before["matched"] or self.read_refresh_count(ocr, catalog, "refresh_click", image) != 1:
                 raise RuntimeError("点击前投资卡或剩余刷新次数已变化，已停在投资页。")
             return True
@@ -299,9 +339,12 @@ class Run:
         self.advance("investment", (560, 820), ("investment",), 12,
                      verify=verify_refresh)
         self.settle(2)
-        after = self.read_investments(ocr, catalog, "after_refresh")
+        after = self.read_investments(ocr, catalog, f"round-{self.round}-after_refresh",
+                                      allow_unstable=allow_unstable)
         if self.read_refresh_count(ocr, catalog, "after_refresh") != 0:
             raise RuntimeError("未确认刷新次数已用尽，已停在投资页。")
+        if after is None:
+            return self.investment_outcome("unknown", [], [], refreshed=True)
         hits = [term for term in after["matched"] if term in targets]
         outcome = "matched" if hits else "miss" if len(after["matched"]) == 3 else "unknown"
         return self.investment_outcome(outcome, hits, after["matched"], refreshed=True)
@@ -314,7 +357,7 @@ class Run:
     def read_refresh_count(self, ocr, catalog, phase, image=None):
         if image is None:
             _, image, _ = self.observe(("investment",), 5)
-        strip = self.root / f"refresh-count-{phase}.png"
+        strip = self.root / f"round-{self.round}-refresh-count-{phase}.png"
         image.crop((580, 800, 714, 841)).resize((536, 164), Image.Resampling.LANCZOS).save(strip)
         read = subprocess.run(["dotnet", str(ocr), str(strip), str(catalog), "investments"],
                               check=True, capture_output=True, encoding="utf-8", timeout=25)
@@ -348,21 +391,74 @@ class Run:
             if result["outcome"] != "miss":
                 return result
 
-            cards = result["cards"]
-            _, image, _ = self.observe(("investment",), 5)
-            index, unseen = exit_card_choice(cards, image, special)
-            if index is None:
-                self.event("investment_exit_blocked", cards=cards, reason="no_ordinary_card")
+            if not self.exit_investment(ocr, catalog, result["cards"], special):
                 return {**result, "outcome": "unknown", "reason": "no_ordinary_card"}
+        return result
 
-            def verify_card(image):
-                if self.matches(image, "confirm_ready"):
-                    return False
-                current = self.recognize_investments(ocr, catalog, image, "exit-card-click")
-                return current["matched"] == cards and exit_card_choice(cards, image, special)[0] == index
+    def exit_investment(self, ocr, catalog, cards, special):
+        _, image, _ = self.observe(("investment",), 5)
+        index, unseen = exit_card_choice(cards, image, special)
+        if index is None:
+            self.event("investment_exit_blocked", cards=cards, reason="no_ordinary_card")
+            return False
 
-            self.event("investment_exit_card", name=cards[index], index=index, unseen_badge=unseen)
-            self.return_home(self.confirm_investment(index, verify_card))
+        def verify_card(image):
+            if self.matches(image, "confirm_ready"):
+                return False
+            current = self.recognize_investments(ocr, catalog, image, f"round-{self.round}-exit-card-click")
+            return current["matched"] == cards and exit_card_choice(cards, image, special)[0] == index
+
+        self.event("investment_exit_card", name=cards[index], index=index, unseen_badge=unseen)
+        self.return_home(self.confirm_investment(index, verify_card))
+        return True
+
+    def run_openings(self, ocr, catalog, modifier_names, required, excluded, require_all, targets, count, special):
+        for self.round in range(1, count + 1):
+            for step in STEPS[:3]:
+                self.advance(*step)
+            self.settle(8)
+
+            modifiers = ()
+            modifier_match = True
+            verify_modifiers = None
+            if required or excluded:
+                modifiers = self.read_modifiers(ocr, catalog, modifier_names)
+                if modifiers is None:
+                    return self.opening_outcome("unknown", "modifiers", reason="unconfirmed_modifiers")
+                hits = required.intersection(modifiers)
+                banned = excluded.intersection(modifiers)
+                modifier_match = not banned and (not required or (hits == required if require_all else bool(hits)))
+                self.event("modifier_result", passed=modifier_match, hits=sorted(hits), excluded=sorted(banned),
+                           modifiers=modifiers)
+                if modifier_match and not targets:
+                    return self.opening_outcome("matched", "modifiers", modifiers=modifiers)
+
+                def verify_modifiers(image):
+                    result = self.modifier_ocr(ocr, catalog, image, f"{self.round}-click")
+                    return confirmed_modifiers(result["raw"], modifier_names) == modifiers
+
+            self.advance(*STEPS[3], verify=verify_modifiers)
+            self.advance(*STEPS[4])
+            if modifier_match:
+                investment = self.check_investments(ocr, catalog, targets)
+                if investment["outcome"] != "miss":
+                    return self.opening_outcome(investment["outcome"], "investment",
+                                                modifiers=modifiers, investment=investment)
+                cards = investment["cards"]
+            else:
+                read = self.read_investments(ocr, catalog, f"round-{self.round}-exit", allow_unstable=True)
+                cards = read["matched"] if read else []
+                if len(cards) != len(TITLES):
+                    return self.opening_outcome("unknown", "investment", modifiers=modifiers,
+                                                reason="unconfirmed_exit_cards")
+
+            if not self.exit_investment(ocr, catalog, cards, special):
+                return self.opening_outcome("unknown", "investment", modifiers=modifiers, reason="no_ordinary_card")
+        return self.opening_outcome("miss", "home", reason="round_limit")
+
+    def opening_outcome(self, outcome, page, **details):
+        result = {"outcome": outcome, "page": page, "round": self.round, **details}
+        self.event("opening_result", **result, inputs=self.input_count)
         return result
 
     def return_home(self, page):
@@ -404,23 +500,37 @@ class Run:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("samples", type=Path, help="Local JSON mapping of page names to full-size sample images")
-    parser.add_argument("--rounds", type=int, choices=(1, 2), help="Set reroll round limit; without targets, force misses for diagnostics")
+    parser.add_argument("--rounds", type=int, help="Opening round limit (1–999); legacy diagnostics only allow 1 or 2")
     parser.add_argument("--resume", choices=("modifiers", "route", "investment", *(step[0] for step in EXIT_STEPS)),
                         help="Resume a reroll test from a verified checkpoint")
     parser.add_argument("--frame-pool", action="store_true")
     parser.add_argument("--modifier-ocr", type=Path, help="OCR probe DLL; stop on a repeatable hit from the opening catalog")
-    parser.add_argument("--target-modifier", help="Require this exact catalog entry in both OCR frames")
+    parser.add_argument("--target-modifier", action="append", default=[], help="Catalog modifier to match; repeat with --opening-ocr")
+    parser.add_argument("--exclude-modifier", action="append", default=[], help="Reject a round with this modifier; repeat as needed")
+    parser.add_argument("--require-all-modifiers", action="store_true", help="Require every target modifier instead of any")
+    parser.add_argument("--opening-ocr", type=Path, help="OCR probe DLL for the combined foreground task, starting at the home page")
     parser.add_argument("--investment-ocr", type=Path, help="Check specified investments, refreshing once on a confirmed miss")
-    parser.add_argument("--target-investment", action="append", help="Catalog target, repeat to match any of several names")
+    parser.add_argument("--target-investment", action="append", default=[], help="Catalog target, repeat to match any of several names")
     parser.add_argument("--catalog", type=Path, default=Path("src/CurrencyWars.App/Profiles/terms.zh-CN.json"))
     args = parser.parse_args()
+    if args.rounds is not None and not 1 <= args.rounds <= (999 if args.opening_ocr else 2):
+        parser.error("--rounds must be 1–999 for --opening-ocr, or 1–2 for diagnostics")
+    if args.opening_ocr:
+        if args.modifier_ocr or args.investment_ocr or args.resume:
+            parser.error("--opening-ocr starts from home and cannot be combined with diagnostics or --resume")
+        if not (args.target_modifier or args.exclude_modifier or args.target_investment):
+            parser.error("--opening-ocr requires at least one target or exclusion")
+        if args.require_all_modifiers and not args.target_modifier:
+            parser.error("--require-all-modifiers requires --target-modifier")
+    elif args.exclude_modifier or args.require_all_modifiers or len(args.target_modifier) > 1:
+        parser.error("multiple targets, exclusions and all-match modifier rules require --opening-ocr")
     if args.modifier_ocr and (args.rounds or args.resume):
         parser.error("--modifier-ocr is a stop-at-modifiers run")
-    if args.target_modifier and not args.modifier_ocr:
-        parser.error("--target-modifier requires --modifier-ocr")
+    if args.target_modifier and not (args.modifier_ocr or args.opening_ocr):
+        parser.error("--target-modifier requires --modifier-ocr or --opening-ocr")
     if args.investment_ocr and (args.modifier_ocr or args.resume):
         parser.error("--investment-ocr cannot be combined with modifier diagnostics or --resume")
-    if bool(args.investment_ocr) != bool(args.target_investment):
+    if not args.opening_ocr and bool(args.investment_ocr) != bool(args.target_investment):
         parser.error("--investment-ocr and --target-investment must be used together")
     if args.resume and not args.rounds:
         parser.error("--resume requires --rounds")
@@ -429,16 +539,26 @@ def main():
     result = {"directory": str(root), "status": "failed"}
     run = None
     try:
-        targets = catalog_targets(args.catalog, args.target_investment) if args.investment_ocr else set()
+        targets = required = excluded = set()
+        modifier_names = {}
+        if args.opening_ocr or args.investment_ocr:
+            terms = json.loads(args.catalog.read_text(encoding="utf-8-sig"))
+            targets = catalog_targets(terms["investments"], args.target_investment, "目标投资")
+            if args.opening_ocr:
+                modifier_names = {term_key(name): name for name in terms["modifiers"]}
+                required = catalog_targets(terms["modifiers"], args.target_modifier, "目标词缀")
+                excluded = catalog_targets(terms["modifiers"], args.exclude_modifier, "排除词缀")
+                if required & excluded:
+                    raise ValueError("同一个词缀不能同时设为目标和排除项。")
         special = set()
-        if args.investment_ocr and args.rounds:
+        if args.opening_ocr or (args.investment_ocr and args.rounds):
             config = Path(__file__).resolve().parents[2] / "src/CurrencyWars.App/Profiles/opening.zh-CN.json"
-            special = {investment_key(term)
+            special = {term_key(term)
                        for term in json.loads(config.read_text(encoding="utf-8-sig"))["specialInvestments"]}
             if not special or "" in special:
                 raise ValueError("页面配置的特殊投资名称无效。")
         sources = json.loads(args.samples.read_text(encoding="utf-8-sig"))
-        if args.rounds:
+        if args.opening_ocr or args.rounds:
             pages = ANCHORS
         elif args.investment_ocr:
             pages = ("home", "mode", "difficulty", "modifiers", "route", "investment")
@@ -460,7 +580,7 @@ def main():
         hwnd, window = next(iter(windows.items()))
         probe.activate_game(hwnd, window["pid"])
         ordinary_titles = []
-        if args.rounds and not args.investment_ocr:
+        if args.rounds and not (args.opening_ocr or args.investment_ocr):
             ordinary_titles.extend(patch(samples["investment"], box) > 205 for box in TITLES)
             for extra in sources.get("ordinaryInvestments", []):
                 index = extra["cardIndex"]
@@ -473,7 +593,13 @@ def main():
         capture_method = probe.MaaWin32ScreencapMethodEnum.FramePool if args.frame_pool else probe.CAPTURE_METHOD
         run = Run(hwnd, window["pid"], samples, ordinary_titles, root, capture_method)
         run.event("screenshot_backend", method=capture_method.name)
-        if args.investment_ocr:
+        if args.opening_ocr:
+            count = args.rounds or 1
+            run.event("opening_settings", required=sorted(required), excluded=sorted(excluded),
+                      require_all=args.require_all_modifiers, investments=sorted(targets), max_rounds=count)
+            result["opening"] = run.run_openings(args.opening_ocr, args.catalog, modifier_names, required,
+                                                 excluded, args.require_all_modifiers, targets, count, special)
+        elif args.investment_ocr:
             run.event("investment_targets", targets=sorted(targets))
             if args.rounds:
                 result["investment"] = run.reroll_investments(args.investment_ocr, args.catalog,
@@ -481,7 +607,7 @@ def main():
             else:
                 result["investment"] = run.refresh_investments(args.investment_ocr, args.catalog, targets)
         elif args.modifier_ocr:
-            run.stop_on_modifier_hit(args.modifier_ocr, args.catalog, args.target_modifier)
+            run.stop_on_modifier_hit(args.modifier_ocr, args.catalog, next(iter(args.target_modifier), None))
         elif args.rounds:
             run.reroll(args.rounds, args.resume)
         else:
