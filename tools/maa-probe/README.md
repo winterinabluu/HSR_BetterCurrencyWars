@@ -77,4 +77,6 @@ $ocr = 'tools/maa-probe/OcrProbe/bin/Debug/net10.0-windows10.0.19041.0/OcrProbe.
 
 前台模式是首版稳定模式的目标。先验证 `DXGI_DesktopDup_Window + Seize` 的点击、换页和重开。
 
-后台模式留作测试版。MaaFramework 6.0.0 提供后台截图方式 `FramePool`，也提供会短暂移动并恢复光标的 `SendMessageWithCursorPos` 和 `PostMessageWithCursorPos`。测试版需在应用侧等待鼠标闲置，确认需要输入时才提交动作，并检查后续画面是否换页。星穹铁道对后台截图和消息点击的兼容性待实机验证。
+后台模式（测试版）已提供 `probe.py --background`（`FramePool + Null` 抓帧，支持 `--frames` / `--interval-ms`）、`bg_input_probe.py`（失焦单步消息点击对比与光标偏移检查）以及 `live_smoke.py --opening-ocr ... --background`（`FramePool + SendMessageWithCursorPos` + 键盘 `Null`，默认点击前等待鼠标静止 `0.8s`，可通过 `--idle-seconds` 调整）。
+
+2026-12-24 实机验证（星穹铁道失焦且 5 个采样点被 MuMu 模拟器遮挡）：`FramePool` 连续抓帧成功且不抢焦点；`SendMessage` / `PostMessage` 无法触发切页；`SendMessageWithCursorPos` 在 2 轮开局闭环中 19/19 次点击均确认换页，光标恢复偏移全部为 `[0, 0]` px。WPF 界面已接入「后台模式（测试版）」开关。

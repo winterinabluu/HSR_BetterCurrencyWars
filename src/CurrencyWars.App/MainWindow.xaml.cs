@@ -67,6 +67,7 @@ public partial class MainWindow : Window
             ExcludedModifiers = string.Join("\n", ExcludedPicker.SelectedTerms),
             TargetInvestments = string.Join("\n", InvestmentPicker.SelectedTerms),
             RequireAllModifiers = AllBox.IsChecked == true,
+            BackgroundMode = BackgroundModeBox.IsChecked == true,
             MaxRounds = rounds
         };
         try
@@ -104,7 +105,9 @@ public partial class MainWindow : Window
         _run = cancellation;
         SetRunning(true);
         LogBox.Clear();
-        SetStatus(settings is null ? "正在激活游戏窗口。" : "正在准备 MaaFramework 前台流程。");
+        SetStatus(settings is null
+            ? "正在激活游戏窗口。"
+            : settings.BackgroundMode ? "正在准备 MaaFramework 后台流程（测试版）。" : "正在准备 MaaFramework 前台流程。");
 
         WindowsGameScreen? game = null;
         try
@@ -293,6 +296,7 @@ public partial class MainWindow : Window
 
         LoadCatalog(settings);
         AllBox.IsChecked = settings.RequireAllModifiers;
+        BackgroundModeBox.IsChecked = settings.BackgroundMode;
         RoundLimitBox.Text = settings.MaxRounds.ToString();
     }
 

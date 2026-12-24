@@ -30,6 +30,7 @@ internal static class MaaOpeningProcess
             excluded = OpeningSettings.Parse(settings.ExcludedModifiers),
             investments = OpeningSettings.Parse(settings.TargetInvestments),
             requireAll = settings.RequireAllModifiers && required.Length > 0,
+            background = settings.BackgroundMode,
             rounds = settings.MaxRounds,
             catalog
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
@@ -55,13 +56,21 @@ internal static class MaaOpeningProcess
         {
             start.ArgumentList.Add(argument);
         }
+        if (settings.BackgroundMode)
+        {
+            start.ArgumentList.Add("--background");
+        }
         // Keep imports scoped to the packaged script and its Python environment.
         start.Environment.Remove("PYTHONPATH");
         start.Environment.Remove("PYTHONHOME");
 
         cancellationToken.ThrowIfCancellationRequested();
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动 MaaFramework 前台流程。");
-        WindowsGameScreen.Native.AllowSetForegroundWindow(process.Id);
+        string modeLabel = settings.BackgroundMode ? "后台" : "前台";
+        using var process = Process.Start(start) ?? throw new InvalidOperationException($"无法启动 MaaFramework {modeLabel}流程。");
+        if (!settings.BackgroundMode)
+        {
+            WindowsGameScreen.Native.AllowSetForegroundWindow(process.Id);
+        }
         Stream input = process.StandardInput.BaseStream;
         Task<string> errors = process.StandardError.ReadToEndAsync();
         Task<JsonElement?> output = ReadOutputAsync(process.StandardOutput, report);
@@ -147,6 +156,14 @@ internal static class MaaOpeningProcess
                 {
                     case "diagnostics":
                         report($"诊断目录 · {Text(row, "directory")}");
+                        break;
+                    case "run_mode":
+                        report(Text(row, "mode") == "background"
+                            ? $"后台模式（测试版） · {Text(row, "screencap")} + {Text(row, "input")}"
+                            : $"前台模式 · {Text(row, "screencap")} + {Text(row, "input")}");
+                        break;
+                    case "mouse_idle_wait":
+                        report("检测到鼠标活动中，等待静止后继续点击。");
                         break;
                     case "page_confirmed":
                         report($"第 {row.GetProperty("round").GetInt32()} 轮 · {PageLabel(Text(row, "page"))}");

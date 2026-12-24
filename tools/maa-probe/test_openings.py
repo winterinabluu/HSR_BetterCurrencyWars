@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 from PIL import Image
 
-from live_smoke import CARD_POINTS, Run, STEPS, confirmed_modifiers, term_key
+from live_smoke import CARD_POINTS, Run, STEPS, confirmed_modifiers, term_key, wait_mouse_idle
 from page_reader import PageReader
 
 
@@ -149,6 +149,58 @@ class OpeningFlowTests(unittest.TestCase):
                 self.assertFalse(reader.matches(next_frame, "home"))
             with frame.copy() as partial_frame:
                 self.assertFalse(reader.matches(partial_frame, "home"))
+
+    def test_wait_mouse_idle_resets_on_move_and_button_press(self):
+        now = [0.0]
+        positions = iter([(0, 0), (5, 0), (5, 0), (5, 0), (5, 0), (5, 0), (5, 0)])
+        presses = iter([False, False, True, False, False, False])
+        waits = []
+        stop = Mock()
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        def read_key(vk):
+            if vk == 1:
+                return -32768 if next(presses, False) else 0
+            return 0
+
+        result = wait_mouse_idle(
+            0.1,
+            1.0,
+            check_stop=stop,
+            cursor_fn=lambda: next(positions, (5, 0)),
+            key_fn=read_key,
+            clock=lambda: now[0],
+            sleep=sleep,
+            on_wait=waits.append,
+        )
+        self.assertEqual(result, (5, 0))
+        self.assertEqual(waits, [0.1])
+        # Initial read (0.0) -> move (0.05) -> press (0.10) -> idle >= 0.1s finishes at 0.25.
+        self.assertGreaterEqual(now[0], 0.20)
+
+    def test_wait_mouse_idle_times_out_when_cursor_keeps_moving(self):
+        now = [0.0]
+        step = [0]
+
+        def move():
+            step[0] += 1
+            return (step[0], 0)
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with self.assertRaisesRegex(RuntimeError, "等待鼠标闲置超时"):
+            wait_mouse_idle(
+                0.2,
+                0.3,
+                check_stop=Mock(),
+                cursor_fn=move,
+                key_fn=lambda vk: 0,
+                clock=lambda: now[0],
+                sleep=sleep,
+            )
 
 
 if __name__ == "__main__":

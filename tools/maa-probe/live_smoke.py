@@ -59,7 +59,43 @@ TITLES = tuple((x - 76, 316, x + 76, 338) for x, _ in CARD_POINTS)
 MODIFIER_SLOTS = 4
 MODIFIER_ICON_PREFIXES = ("之", "會")
 BADGE_CENTERS = (532, 966, 1400)
+BACKGROUND_CAPTURE_METHOD = probe.MaaWin32ScreencapMethodEnum.FramePool
+BACKGROUND_INPUT_METHOD = probe.MaaWin32InputMethodEnum.SendMessageWithCursorPos
 KEY_STATE = probe.native(probe.user, "GetAsyncKeyState", ct.c_short, ct.c_int)
+GET_CURSOR_POS = probe.native(probe.user, "GetCursorPos", win.BOOL, ct.POINTER(win.POINT))
+
+
+def cursor_position():
+    point = win.POINT()
+    return (point.x, point.y) if GET_CURSOR_POS(ct.byref(point)) else None
+
+
+def wait_mouse_idle(idle_seconds, timeout_seconds, *, check_stop, cursor_fn=cursor_position,
+                    key_fn=KEY_STATE, clock=time.monotonic, sleep=time.sleep, on_wait=None):
+    if idle_seconds <= 0:
+        if key_fn(1) < 0 or key_fn(2) < 0:
+            raise RuntimeError("鼠标按键正在按下，已取消本次点击。")
+        return cursor_fn()
+    deadline = clock() + max(idle_seconds, timeout_seconds)
+    last_pos = cursor_fn()
+    idle_since = clock()
+    reported = False
+    while True:
+        check_stop()
+        now = clock()
+        pos = cursor_fn()
+        pressed = key_fn(1) < 0 or key_fn(2) < 0
+        if pressed or pos != last_pos:
+            last_pos = pos
+            idle_since = now
+            if not reported and on_wait is not None:
+                reported = True
+                on_wait(idle_seconds)
+        elif now - idle_since >= idle_seconds:
+            return pos
+        if now >= deadline:
+            raise RuntimeError("等待鼠标闲置超时，已停在当前页面。")
+        sleep(0.05)
 
 
 class StopRequested(RuntimeError):
@@ -137,7 +173,9 @@ def complete_investments(cards):
 
 class Run:
     def __init__(self, hwnd, pid, samples, ordinary_titles, root, capture_method=probe.CAPTURE_METHOD,
-                 *, stop=None, stream_events=False, live_ocr=None, catalog=None):
+                 *, stop=None, stream_events=False, live_ocr=None, catalog=None,
+                 input_method=probe.INPUT_METHOD, require_foreground=True,
+                 mouse_idle_seconds=0.8, idle_timeout_seconds=30.0):
         self.hwnd = hwnd
         self.pid = pid
         self.samples = samples
@@ -148,11 +186,16 @@ class Run:
         self.completed_rounds = 0
         self.stop = stop
         self.stream_events = stream_events
+        self.require_foreground = require_foreground
+        self.input_method = input_method
+        self.mouse_idle_seconds = mouse_idle_seconds
+        self.idle_timeout_seconds = idle_timeout_seconds
         self.page_reader = None
         if live_ocr is not None:
             self.page_reader = PageReader(
                 lambda canvas: self.read_page_labels(canvas, live_ocr, catalog), term_key, self.event)
-        self.controller = probe.Win32Controller(hwnd, capture_method, probe.INPUT_METHOD, probe.INPUT_METHOD)
+        keyboard_method = input_method if require_foreground else probe.MaaWin32InputMethodEnum.Null
+        self.controller = probe.Win32Controller(hwnd, capture_method, input_method, keyboard_method)
         if not self.controller.set_screenshot_use_raw_size(True) or not self.controller.post_connection().wait().succeeded:
             raise RuntimeError("无法以原始尺寸绑定 MaaFramework 控制器。")
 
@@ -169,9 +212,11 @@ class Run:
 
     def live_frame(self):
         self.check_stop()
-        geometry = probe.client_geometry(self.hwnd, self.pid)
+        geometry = probe.client_geometry(self.hwnd, self.pid, require_foreground=self.require_foreground)
         job = self.controller.post_screencap().wait()
-        if not job.succeeded or geometry != probe.client_geometry(self.hwnd, self.pid):
+        if not job.succeeded or geometry != probe.client_geometry(
+            self.hwnd, self.pid, require_foreground=self.require_foreground
+        ):
             raise RuntimeError("截图失败或窗口位置发生变化。")
         pixels = job.get()
         width, height = geometry["size"]
@@ -238,7 +283,18 @@ class Run:
             self.live_frame()
             time.sleep(0.25)
 
+    def wait_for_mouse_idle(self):
+        return wait_mouse_idle(
+            self.mouse_idle_seconds,
+            self.idle_timeout_seconds,
+            check_stop=self.check_stop,
+            on_wait=lambda seconds: self.event("mouse_idle_wait", idleSeconds=seconds),
+        )
+
     def advance(self, page, point, next_pages, seconds, verify=None, *, verify_retries=0):
+        background = not getattr(self, "require_foreground", True)
+        if background:
+            self.wait_for_mouse_idle()
         for _ in range(verify_retries + 1):
             _, image, geometry = self.observe((page,), 5)
             verified = True if verify is None else verify(image)
@@ -255,15 +311,31 @@ class Run:
         top, width, height = geometry.pop("content")
         x, y = round(x * width / SIZE[0]), top + round(y * height / SIZE[1])
         origin = geometry["origin"]
-        hit = probe.window_from_point(win.POINT(origin[0] + x, origin[1] + y))
-        if (KEY_STATE(1) < 0 or KEY_STATE(2) < 0
-                or not hit or probe.root_window(hit, 2) != self.hwnd
-                or geometry != probe.client_geometry(self.hwnd, self.pid)):
-            raise RuntimeError("鼠标正在操作，或点击前窗口、点位发生变化。")
+        cursor_before = None
+        if background:
+            if KEY_STATE(1) < 0 or KEY_STATE(2) < 0:
+                self.wait_for_mouse_idle()
+            if geometry != probe.client_geometry(self.hwnd, self.pid, require_foreground=False):
+                raise RuntimeError("点击前游戏窗口位置或尺寸发生变化。")
+            cursor_before = cursor_position()
+        else:
+            hit = probe.window_from_point(win.POINT(origin[0] + x, origin[1] + y))
+            if (KEY_STATE(1) < 0 or KEY_STATE(2) < 0
+                    or not hit or probe.root_window(hit, 2) != self.hwnd
+                    or geometry != probe.client_geometry(self.hwnd, self.pid)):
+                raise RuntimeError("鼠标正在操作，或点击前窗口、点位发生变化。")
         self.check_stop()
         self.input_count = action
         accepted = self.controller.post_click(x, y).wait().succeeded
-        self.event("input_result", action=action, page=page, point=(x, y), accepted=accepted)
+        extra = {}
+        if background:
+            cursor_after = cursor_position()
+            delta = (
+                [cursor_after[0] - cursor_before[0], cursor_after[1] - cursor_before[1]]
+                if cursor_before is not None and cursor_after is not None else None
+            )
+            extra = {"cursorBefore": cursor_before, "cursorAfter": cursor_after, "cursorDelta": delta}
+        self.event("input_result", action=action, page=page, point=(x, y), accepted=accepted, **extra)
         if not accepted:
             raise RuntimeError("MaaFramework 点击失败。")
         time.sleep(0.2)
@@ -571,6 +643,10 @@ def main():
     parser.add_argument("--resume", choices=("modifiers", "route", "investment", *(step[0] for step in EXIT_STEPS)),
                         help="Resume a reroll test from a verified checkpoint")
     parser.add_argument("--frame-pool", action="store_true")
+    parser.add_argument("--background", action="store_true",
+                        help="后台测试版模式：FramePool + SendMessageWithCursorPos，不激活窗口，点击前等待鼠标闲置")
+    parser.add_argument("--idle-seconds", type=float, default=0.8,
+                        help="后台模式下点击前要求鼠标闲置的秒数（0–10，默认 0.8）")
     parser.add_argument("--modifier-ocr", type=Path, help="OCR probe DLL; stop on a repeatable hit from the opening catalog")
     parser.add_argument("--target-modifier", action="append", default=[], help="Catalog modifier to match; repeat with --opening-ocr")
     parser.add_argument("--exclude-modifier", action="append", default=[], help="Reject a round with this modifier; repeat as needed")
@@ -598,6 +674,8 @@ def main():
         args.target_investment = request["investments"]
         args.require_all_modifiers = request["requireAll"]
         args.rounds = request["rounds"]
+        if request.get("background"):
+            args.background = True
         stop = Event()
 
         def watch_parent():
@@ -607,6 +685,8 @@ def main():
                 stop.set()
 
         Thread(target=watch_parent, daemon=True).start()
+    if not 0.0 <= args.idle_seconds <= 10.0:
+        parser.error("--idle-seconds must be between 0 and 10")
     if args.rounds is not None and not 1 <= args.rounds <= (999 if args.opening_ocr else 2):
         parser.error("--rounds must be 1–999 for --opening-ocr, or 1–2 for diagnostics")
     if args.opening_ocr:
@@ -678,7 +758,8 @@ def main():
         if len(windows) != 1:
             raise RuntimeError("需要有且仅有一个可见的 StarRail 窗口。")
         hwnd, window = next(iter(windows.items()))
-        probe.activate_game(hwnd, window["pid"])
+        if not args.background:
+            probe.activate_game(hwnd, window["pid"])
         ordinary_titles = []
         if args.rounds and not (args.opening_ocr or args.investment_ocr):
             ordinary_titles.extend(patch(samples["investment"], box) > 205 for box in TITLES)
@@ -690,10 +771,16 @@ def main():
                     if sample.size != SIZE:
                         raise ValueError("普通投资参考帧必须是 1600×900。")
                     ordinary_titles.append(patch(sample, TITLES[index]) > 205)
-        capture_method = probe.MaaWin32ScreencapMethodEnum.FramePool if args.frame_pool else probe.CAPTURE_METHOD
+        capture_method = BACKGROUND_CAPTURE_METHOD if (args.background or args.frame_pool) else probe.CAPTURE_METHOD
+        input_method = BACKGROUND_INPUT_METHOD if args.background else probe.INPUT_METHOD
         run = Run(hwnd, window["pid"], samples, ordinary_titles, root, capture_method,
                   stop=stop, stream_events=args.wpf,
-                  live_ocr=args.opening_ocr if args.samples is None else None, catalog=args.catalog)
+                  live_ocr=args.opening_ocr if args.samples is None else None, catalog=args.catalog,
+                  input_method=input_method, require_foreground=not args.background,
+                  mouse_idle_seconds=args.idle_seconds)
+        run.event("run_mode", mode="background" if args.background else "foreground",
+                  screencap=capture_method.name, input=input_method.name,
+                  idleSeconds=args.idle_seconds if args.background else 0)
         run.event("screenshot_backend", method=capture_method.name)
         if args.opening_ocr:
             run.event("page_recognition", method="live_ocr" if args.samples is None else "references")

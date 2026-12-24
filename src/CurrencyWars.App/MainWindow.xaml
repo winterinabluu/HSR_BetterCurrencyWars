@@ -41,6 +41,10 @@
                                VerticalAlignment="Center" Padding="0" Margin="0,0,10,0"/>
                         <TextBox x:Name="RoundLimitBox" Width="70" MaxLength="3"/>
                     </StackPanel>
+                    <CheckBox x:Name="BackgroundModeBox" Margin="0,12,0,0"
+                              Content="后台模式（测试版 · FramePool + 消息点击）"/>
+                    <TextBlock Margin="22,3,0,0" FontSize="12" TextWrapping="Wrap" Foreground="#49596D"
+                               Text="允许游戏失焦或被遮挡（不可最小化）。每次点击前等待鼠标静止，短暂接管并恢复光标。"/>
                     <Expander Header="词条库" Margin="0,12,0,0">
                         <StackPanel Margin="0,8,0,0">
                             <WrapPanel>

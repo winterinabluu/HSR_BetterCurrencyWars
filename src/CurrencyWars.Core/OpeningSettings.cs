@@ -6,6 +6,7 @@ public sealed record OpeningSettings
     public string ExcludedModifiers { get; init; } = "";
     public string TargetInvestments { get; init; } = "";
     public bool RequireAllModifiers { get; init; }
+    public bool BackgroundMode { get; init; }
     public int MaxRounds { get; init; } = 20;
 
     internal string[] Required => Parse(RequiredModifiers);
