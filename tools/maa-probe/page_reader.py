@@ -1,0 +1,96 @@
+"""Confirm opening pages by their visible labels in the current frame."""
+
+from PIL import Image
+
+
+PAGE_LABELS = {
+    "home": (
+        ((20, 70, 440, 157), ("货币战争",)),
+        ((1205, 788, 1441, 834), ("开始货币战争",)),
+    ),
+    "mode": (
+        ((67, 168, 191, 209), ("标准博弈",)),
+        ((1291, 784, 1437, 820), ("进入标准博弈", "开始标准博弈")),
+    ),
+    "difficulty": (
+        ((1355, 790, 1463, 823), ("开始对局",)),
+    ),
+    "modifiers": (
+        ((391, 145, 577, 187), ("本场对局首领",)),
+        ((1117, 803, 1210, 839), ("下一步",)),
+    ),
+    "route": (
+        ((180, 130, 630, 340), ("位面", "第一位面")),
+        ((716, 786, 882, 820), ("点击空白处继续", "点击空白继续")),
+    ),
+    "investment": (
+        ((716, 59, 881, 109), ("投资环境", "资环境")),
+        ((550, 790, 720, 846), ("剩余次数1", "剩余次数0", "剩餘次数1", "剩餘次数0")),
+    ),
+    "board_overlay": (
+        ((590, 350, 1020, 440), ("本局奇遇",)),
+        ((718, 569, 885, 607), ("点击空白处继续", "点击空处继续", "点击空白继续")),
+    ),
+    "board": (
+        ((15, 20, 570, 90), ("备战阶段",)),
+        ((1323, 803, 1386, 837), ("商店",)),
+    ),
+    "abandon": (
+        ((520, 345, 1090, 531), ("当前进度",)),
+        ((580, 601, 705, 638), ("放弃并结算",)),
+    ),
+    "failed": (
+        ((600, 140, 1000, 235), ("挑战失败", "挑找失败")),
+        ((758, 729, 845, 765), ("下一步",)),
+    ),
+    "details": (
+        ((364, 146, 502, 186), ("对局未完成",)),
+        ((755, 732, 845, 767), ("下一页",)),
+    ),
+    "return": (
+        ((500, 120, 1050, 230), ("总经济",)),
+        ((725, 732, 876, 767), ("返回货币战争",)),
+    ),
+}
+
+
+class PageReader:
+    def __init__(self, read, normalize, report):
+        self.read = read
+        self.normalize = normalize
+        self.report = report
+        self.frame = None
+        self.results = {}
+
+    def matches(self, frame, page):
+        if frame is not self.frame:
+            self.frame = frame
+            self.results.clear()
+        if page not in self.results:
+            self.results[page] = self._read(frame, page)
+        return self.results[page]
+
+    def _read(self, frame, page):
+        labels = PAGE_LABELS[page]
+        crops = []
+        for box, _ in labels:
+            crop = frame.crop(box).convert("RGB")
+            scale = 2 if crop.width >= 300 else 3
+            crops.append(crop.resize((crop.width * scale, crop.height * scale), Image.Resampling.LANCZOS))
+        gap = 32
+        canvas = Image.new("RGB", (max(crop.width for crop in crops), sum(crop.height + gap for crop in crops)))
+        bands = []
+        top = 0
+        for crop in crops:
+            canvas.paste(crop, (0, top))
+            bands.append((top, top + crop.height))
+            top += crop.height + gap
+        lines = self.read(canvas)
+        recognized = [
+            [self.normalize(line["text"]) for line in lines if low <= line["y"] * canvas.height < high]
+            for low, high in bands
+        ]
+        confirmed = all(any(text in aliases for text in texts) for (_, aliases), texts in zip(labels, recognized))
+        if not confirmed:
+            self.report("page_ocr_miss", page=page, labels=recognized)
+        return confirmed

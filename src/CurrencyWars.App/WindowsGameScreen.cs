@@ -30,11 +30,13 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
         _ocr = ocr;
     }
 
+    internal static OcrEngine CreateOcr() => OcrEngine.TryCreateFromLanguage(new Language("zh-Hans"))
+        ?? OcrEngine.TryCreateFromLanguage(new Language("zh-CN"))
+        ?? throw new InvalidOperationException("Windows 缺少简体中文 OCR。请安装简体中文语言的光学字符识别组件。");
+
     public static WindowsGameScreen Connect()
     {
-        var ocr = OcrEngine.TryCreateFromLanguage(new Language("zh-Hans"))
-            ?? OcrEngine.TryCreateFromLanguage(new Language("zh-CN"))
-            ?? throw new InvalidOperationException("Windows 缺少简体中文 OCR。请安装简体中文语言的光学字符识别组件。");
+        var ocr = CreateOcr();
         IntPtr foreground = Native.GetForegroundWindow();
         IntPtr window = IntPtr.Zero;
         foreach (var process in Process.GetProcessesByName("StarRail"))
@@ -113,7 +115,7 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
         return recognized;
     }
 
-    private static async Task<ScreenText> RecognizeAsync(OcrEngine ocr, Bitmap capture, CancellationToken token)
+    internal static async Task<ScreenText> RecognizeAsync(OcrEngine ocr, Bitmap capture, CancellationToken token)
     {
         double scale = Math.Min(1.0, OcrEngine.MaxImageDimension / (double)Math.Max(capture.Width, capture.Height));
         using var resized = scale < 1.0
@@ -313,6 +315,7 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
 
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int processId);
         [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
         [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
         [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);

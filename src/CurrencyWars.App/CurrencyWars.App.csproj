@@ -18,6 +18,8 @@
 
   <ItemGroup>
     <None Update="Profiles\*.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\tools\maa-probe\live_smoke.py;..\..\tools\maa-probe\page_reader.py;..\..\tools\maa-probe\probe.py;..\..\tools\maa-probe\requirements.txt"
+             Link="Maa\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
   </ItemGroup>

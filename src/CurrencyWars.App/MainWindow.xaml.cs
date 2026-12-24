@@ -18,6 +18,7 @@ public partial class MainWindow : Window
     private static readonly string DiagnosticDirectory = Path.Combine(DataDirectory, "diagnostics");
     private CancellationTokenSource? _run;
     private bool _closing;
+    private bool _closeAfterStop;
     private bool _hotKeyRegistered;
     private HwndSource? _windowSource;
 
@@ -45,7 +46,7 @@ public partial class MainWindow : Window
     {
         if (message == 0x0312 && wParam.ToInt32() == StopHotKeyId)
         {
-            _run?.Cancel();
+            RequestStop();
             handled = true;
         }
 
@@ -103,40 +104,51 @@ public partial class MainWindow : Window
         _run = cancellation;
         SetRunning(true);
         LogBox.Clear();
-        SetStatus("正在激活游戏窗口。");
+        SetStatus(settings is null ? "正在激活游戏窗口。" : "正在准备 MaaFramework 前台流程。");
 
         WindowsGameScreen? game = null;
         try
         {
-            OpeningProfile? profile = settings is null ? null : OpeningProfile.Load(
-                Path.Combine(AppContext.BaseDirectory, "Profiles", "opening.zh-CN.json"));
-            game = WindowsGameScreen.Connect();
-            await Task.Delay(500, cancellation.Token);
-            if (settings is null)
+            if (settings is not null)
             {
-                string? pause = null;
-                while ((await game.ReadAsync(cancellation.Token)).PauseReason is { } reason)
+                var catalog = _catalog with
                 {
-                    if (reason != pause)
+                    Revision = Math.Max(1, _catalog.Revision),
+                    Modifiers = OpeningCatalog.Merge(_catalog.Modifiers, OpeningSettings.Parse(_catalogPreferences.CustomModifiers),
+                        OpeningSettings.Parse(settings.RequiredModifiers), OpeningSettings.Parse(settings.ExcludedModifiers)),
+                    Investments = OpeningCatalog.Merge(_catalog.Investments, OpeningSettings.Parse(_catalogPreferences.CustomInvestments),
+                        OpeningSettings.Parse(settings.TargetInvestments))
+                };
+                string outcome = await MaaOpeningProcess.RunAsync(settings, catalog, DataDirectory, DiagnosticDirectory,
+                    message =>
                     {
-                        SetStatus(reason);
-                        pause = reason;
-                    }
-                    await Task.Delay(350, cancellation.Token);
+                        if (!cancellation.IsCancellationRequested)
+                        {
+                            SetStatus(message);
+                        }
+                    }, cancellation.Token);
+                SetStatus(outcome);
+                if (outcome.StartsWith("已命中", StringComparison.Ordinal))
+                {
+                    System.Media.SystemSounds.Asterisk.Play();
                 }
-                game.SaveDiagnostics(DiagnosticDirectory);
-                SetStatus("诊断截图和 OCR 文字已保存。");
                 return;
             }
 
-            var runner = new OpeningRunner(game, profile!, SetStatus);
-            var result = await runner.RunAsync(settings, cancellation.Token);
-            if (!result.Matched)
+            game = WindowsGameScreen.Connect();
+            await Task.Delay(500, cancellation.Token);
+            string? pause = null;
+            while ((await game.ReadAsync(cancellation.Token)).PauseReason is { } reason)
             {
-                SetStatus(result.Message);
+                if (reason != pause)
+                {
+                    SetStatus(reason);
+                    pause = reason;
+                }
+                await Task.Delay(350, cancellation.Token);
             }
-
-            System.Media.SystemSounds.Asterisk.Play();
+            game.SaveDiagnostics(DiagnosticDirectory);
+            SetStatus("诊断截图和 OCR 文字已保存。");
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -162,14 +174,28 @@ public partial class MainWindow : Window
             game?.Dispose();
             ReleaseHotKey(handle);
             _run = null;
-            if (!_closing)
+            if (_closeAfterStop)
+            {
+                _ = Dispatcher.BeginInvoke(new Action(Close));
+            }
+            else if (!_closing)
             {
                 SetRunning(false);
             }
         }
     }
 
-    private void Stop_Click(object sender, RoutedEventArgs e) => _run?.Cancel();
+    private void Stop_Click(object sender, RoutedEventArgs e) => RequestStop();
+
+    private void RequestStop()
+    {
+        if (_run is { IsCancellationRequested: false } run)
+        {
+            StopButton.IsEnabled = false;
+            SetStatus("正在停止。");
+            run.Cancel();
+        }
+    }
 
     private void OpenDiagnostics_Click(object sender, RoutedEventArgs e)
     {
@@ -186,11 +212,22 @@ public partial class MainWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
+        base.OnClosing(e);
+        if (e.Cancel)
+        {
+            return;
+        }
+        if (_run is not null)
+        {
+            e.Cancel = true;
+            _closeAfterStop = true;
+            RequestStop();
+            return;
+        }
+
         _closing = true;
-        _run?.Cancel();
         ReleaseHotKey(new WindowInteropHelper(this).Handle);
         _windowSource?.RemoveHook(WindowMessage);
-        base.OnClosing(e);
     }
 
     private void ReleaseHotKey(IntPtr handle)

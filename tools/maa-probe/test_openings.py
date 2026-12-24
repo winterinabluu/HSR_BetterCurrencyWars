@@ -1,7 +1,11 @@
 import unittest
+from pathlib import Path
 from unittest.mock import Mock
 
-from live_smoke import Run, STEPS, confirmed_modifiers
+from PIL import Image
+
+from live_smoke import CARD_POINTS, Run, STEPS, confirmed_modifiers, term_key
+from page_reader import PageReader
 
 
 MODIFIERS = ("第一位面强化", "沉重脚步", "同步行动", "首领强化")
@@ -61,11 +65,59 @@ class OpeningFlowTests(unittest.TestCase):
         self.run.read_modifiers.assert_not_called()
 
     def test_unknown_cards_stop_without_refreshing_or_exiting(self):
-        self.run.read_investments.return_value = {"matched": CARDS[:2]}
+        self.run.read_refresh_count = Mock()
+        for cards in (CARDS[:2], [CARDS[0], CARDS[1], CARDS[0]]):
+            with self.subTest(cards=cards):
+                self.run.advance.reset_mock()
+                self.run.read_investments.return_value = {"matched": cards}
+                result = self.opening(targets=(CARDS[0],), rounds=2)
+                self.assertEqual((result["outcome"], result["page"], result["round"]), ("unknown", "investment", 1))
+                self.assertEqual(self.run.advance.call_count, 5)
+                self.run.read_refresh_count.assert_not_called()
+                self.run.exit_investment.assert_not_called()
+
+    def test_unknown_card_after_refresh_stops_even_with_a_known_target(self):
+        self.run.read_investments.side_effect = [
+            {"matched": CARDS},
+            {"matched": [CARDS[0], "青梅牛马"]},
+        ]
+        self.run.read_refresh_count = Mock(side_effect=[1, 0])
         result = self.opening(targets=("青梅牛马",), rounds=2)
         self.assertEqual((result["outcome"], result["page"], result["round"]), ("unknown", "investment", 1))
+        self.assertTrue(result["investment"]["refreshed"])
+        self.assertEqual(self.run.advance.call_count, 6)
+        self.run.exit_investment.assert_not_called()
+
+    def test_modifier_miss_does_not_select_an_unknown_investment_set(self):
+        self.run.read_investments.return_value = {"matched": CARDS[:2]}
+        result = self.opening(required=("战争边疆",), rounds=2)
+        self.assertEqual((result["outcome"], result["page"], result["round"]), ("unknown", "investment", 1))
+        self.assertEqual(result["reason"], "unconfirmed_exit_cards")
         self.assertEqual(self.run.advance.call_count, 5)
         self.run.exit_investment.assert_not_called()
+
+    def test_exit_card_verification_retries_only_inconclusive_frames(self):
+        run = Run.__new__(Run)
+        run.input_count = 0
+        run.root = Path(".")
+        for results, expected_frames, error in (
+            ([None, True], 2, "before-click frame"),
+            ([None, False], 2, "页面内容发生变化"),
+            ([None, None, None], 3, "无法复核全部投资卡"),
+        ):
+            with self.subTest(results=results):
+                images = [Mock() for _ in range(3)]
+                for image in images:
+                    image.save.side_effect = OSError("before-click frame")
+                run.observe = Mock(side_effect=[("investment", image, {}) for image in images])
+                verify = Mock(side_effect=results)
+                with self.assertRaisesRegex((RuntimeError, OSError), error):
+                    run.advance("investment", CARD_POINTS[0], ("confirm_ready",), 8,
+                                verify=verify, verify_retries=2)
+                self.assertEqual(run.observe.call_count, expected_frames)
+                self.assertEqual([call.args[0] for call in verify.call_args_list], images[:expected_frames])
+                saved = [image for image in images if image.save.called]
+                self.assertEqual(saved, [images[1]] if results[-1] is True else [])
 
     def test_unknown_modifiers_stop_before_next_page(self):
         self.run.read_modifiers.return_value = None
@@ -79,6 +131,24 @@ class OpeningFlowTests(unittest.TestCase):
         self.assertEqual(confirmed_modifiers(raw, self.names), tuple(sorted(MODIFIERS)))
         self.assertIsNone(confirmed_modifiers(raw[:3], self.names))
         self.assertIsNone(confirmed_modifiers([*raw[:3], "未知首领强化"], self.names))
+
+    def test_live_page_requires_labels_in_their_own_regions_on_each_frame(self):
+        header = {"text": "货 币 战 争", "y": 0.2}
+        button = {"text": "开 始「货 币 战 争」", "y": 0.8}
+        read = Mock(side_effect=[
+            [header, button],
+            [{**header, "y": 0.8}, {**button, "y": 0.2}],
+            [button],
+        ])
+        reader = PageReader(read, term_key, Mock())
+        with Image.new("RGB", (1600, 900)) as frame:
+            self.assertTrue(reader.matches(frame, "home"))
+            self.assertTrue(reader.matches(frame, "home"))
+            read.assert_called_once()
+            with frame.copy() as next_frame:
+                self.assertFalse(reader.matches(next_frame, "home"))
+            with frame.copy() as partial_frame:
+                self.assertFalse(reader.matches(partial_frame, "home"))
 
 
 if __name__ == "__main__":
