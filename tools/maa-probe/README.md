@@ -65,6 +65,16 @@ $ocr = 'tools/maa-probe/OcrProbe/bin/Debug/net10.0-windows10.0.19041.0/OcrProbe.
 
 ## 运行模式
 
+### 前台开局筛选
+
+从货币战争首页运行 `--opening-ocr`。默认用实时帧中的页面标题和按钮确认页面，与 WPF 的识别方式相同。需要对照原有探针时，可传入完整的本机参考帧清单。可重复指定 `--target-modifier`、`--exclude-modifier` 和 `--target-investment`。默认命中任意目标词缀即可，加上 `--require-all-modifiers` 后需要全部命中。任何排除项命中都淘汰本轮。只设词缀条件时，命中停在词条页。设置投资目标时，词缀条件通过后才检查投资，首批明确未命中且还有一次机会时刷新一次。
+
+```powershell
+& $probePython -X utf8 tools/maa-probe/live_smoke.py --opening-ocr $ocr --target-modifier 同步行动 --exclude-modifier 沉重脚步 --target-investment 青梅牛马 --rounds 2
+```
+
+明确未命中时走普通投资、退出结算、返回首页。目标词缀和排除项使用当前已采样的四槽词条布局，连续两次读全并一致后才判定。词条或投资结果不确定时停在当前页。默认尝试 1 轮，可用 `--rounds` 设置为 1 到 999。JSON 结果的 `opening.outcome` 为 `matched`、`unknown` 或 `miss`，日志保存每轮的 OCR 和动作。
+
 前台模式是首版稳定模式的目标。先验证 `DXGI_DesktopDup_Window + Seize` 的点击、换页和重开。
 
 后台模式留作测试版。MaaFramework 6.0.0 提供后台截图方式 `FramePool`，也提供会短暂移动并恢复光标的 `SendMessageWithCursorPos` 和 `PostMessageWithCursorPos`。测试版需在应用侧等待鼠标闲置，确认需要输入时才提交动作，并检查后续画面是否换页。星穹铁道对后台截图和消息点击的兼容性待实机验证。
