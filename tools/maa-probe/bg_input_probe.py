@@ -21,7 +21,6 @@ from maa.library import Library
 import probe
 
 
-SIZE = (1600, 900)
 DEFAULT_POINT = (1323, 809)  # Home screen: Start Currency Wars
 ALLOWED_METHODS = (
     "SendMessage",
@@ -115,14 +114,6 @@ def main():
         geometry = probe.client_geometry(hwnd, window["pid"], require_foreground=False)
         report["client"] = geometry
         width, height = geometry["size"]
-        content_height = round(width * SIZE[1] / SIZE[0])
-        top = (height - content_height) // 2
-        if top < 0 or height - content_height > height * 0.15:
-            raise RuntimeError("客户区比例非 16:9 范围。")
-        click_x = round(ref_x * width / SIZE[0])
-        click_y = top + round(ref_y * content_height / SIZE[1])
-        report["clickPoint"] = [click_x, click_y]
-
         controller = Win32Controller(
             hwnd, MaaWin32ScreencapMethodEnum.FramePool, input_method, MaaWin32InputMethodEnum.Null
         )
@@ -132,6 +123,9 @@ def main():
         before_state = probe.window_observation(hwnd)
         before_cursor = cursor_pos()
         before_frame = grab_frame(controller, hwnd, window["pid"], geometry)
+        viewport = probe.content_viewport(before_frame)
+        click_x, click_y = probe.client_point((ref_x, ref_y), viewport)
+        report["clickPoint"] = [click_x, click_y]
         Image.fromarray(before_frame[:, :, ::-1]).save(directory / "before.png")
         report["windowStateBefore"] = before_state
         report["cursorBefore"] = before_cursor

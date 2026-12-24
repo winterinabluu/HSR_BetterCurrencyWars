@@ -68,6 +68,7 @@ public partial class MainWindow : Window
             TargetInvestments = string.Join("\n", InvestmentPicker.SelectedTerms),
             RequireAllModifiers = AllBox.IsChecked == true,
             BackgroundMode = BackgroundModeBox.IsChecked == true,
+            UseForegroundFramePool = ForegroundFramePoolBox.IsChecked == true,
             MaxRounds = rounds
         };
         try
@@ -107,7 +108,9 @@ public partial class MainWindow : Window
         LogBox.Clear();
         SetStatus(settings is null
             ? "正在激活游戏窗口。"
-            : settings.BackgroundMode ? "正在准备 MaaFramework 后台流程（测试版）。" : "正在准备 MaaFramework 前台流程。");
+            : settings.BackgroundMode ? "正在准备 MaaFramework 后台流程（测试版）。"
+            : settings.ForegroundFramePoolEnabled ? "正在准备 MaaFramework 前台流程（FramePool）。"
+            : "正在准备 MaaFramework 前台流程。");
 
         WindowsGameScreen? game = null;
         try
@@ -117,7 +120,7 @@ public partial class MainWindow : Window
                 var catalog = _catalog with
                 {
                     Revision = Math.Max(1, _catalog.Revision),
-                    Modifiers = OpeningCatalog.Merge(_catalog.Modifiers, OpeningSettings.Parse(_catalogPreferences.CustomModifiers),
+                    Modifiers = ModifierTerms(_catalog.Modifiers, OpeningSettings.Parse(_catalogPreferences.CustomModifiers),
                         OpeningSettings.Parse(settings.RequiredModifiers), OpeningSettings.Parse(settings.ExcludedModifiers)),
                     Investments = OpeningCatalog.Merge(_catalog.Investments, OpeningSettings.Parse(_catalogPreferences.CustomInvestments),
                         OpeningSettings.Parse(settings.TargetInvestments))
@@ -297,6 +300,7 @@ public partial class MainWindow : Window
         LoadCatalog(settings);
         AllBox.IsChecked = settings.RequireAllModifiers;
         BackgroundModeBox.IsChecked = settings.BackgroundMode;
+        ForegroundFramePoolBox.IsChecked = settings.UseForegroundFramePool;
         RoundLimitBox.Text = settings.MaxRounds.ToString();
     }
 

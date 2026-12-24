@@ -19,10 +19,10 @@ import numpy as np
 from PIL import Image, ImageOps
 
 import probe
-from page_reader import PageReader
+from page_reader import PageReader, centered_panel_crop, centered_panel_y
 
 
-SIZE = (1600, 900)
+SIZE = probe.REFERENCE_SIZE
 # Each pair covers two independent, static parts of a known page.
 ANCHORS = {
     "home": ((45, 100, 211, 137), (1215, 793, 1431, 829)),
@@ -102,6 +102,10 @@ class StopRequested(RuntimeError):
     pass
 
 
+class PageTimeout(RuntimeError):
+    pass
+
+
 def read_ocr(ocr, catalog, image, *mode):
     command = [str(ocr), "--maa-ocr"] if ocr.suffix.lower() == ".exe" else ["dotnet", str(ocr)]
     read = subprocess.run([*command, str(image), str(catalog), *mode],
@@ -133,7 +137,7 @@ def catalog_targets(names, requested, label):
 
 
 def confirmed_modifiers(raw, names):
-    # The OCR strip includes icons that have been read as leading characters.
+    # An icon can still be read as a leading character.
     if len(raw) != MODIFIER_SLOTS:
         return None
     found = []
@@ -148,9 +152,85 @@ def confirmed_modifiers(raw, names):
     return tuple(sorted(found))
 
 
+def modifier_slot_crops(image):
+    strip = image.crop((250, 799, 995, 839)).convert("RGB")
+    pixels = np.asarray(strip)
+    columns = np.flatnonzero((pixels[11:35].min(axis=2) > 125).any(axis=0))
+    groups = np.split(columns, np.flatnonzero(np.diff(columns) > 23) + 1)
+    if len(groups) > MODIFIER_SLOTS and groups[MODIFIER_SLOTS][0] - groups[MODIFIER_SLOTS - 1][-1] > 64:
+        # Bright animation outside the four slots is separated from the last name.
+        groups = groups[:MODIFIER_SLOTS]
+    if len(groups) != MODIFIER_SLOTS:
+        return None
+
+    slots = []
+    for index, group in enumerate(groups):
+        if group[-1] - group[0] < 45:
+            # A bright icon can be the only part above the discovery threshold.
+            # Extend into the dim text but leave space before the next slot.
+            end = groups[index + 1][0] if index + 1 < len(groups) else strip.width
+            start = group[-1] + 4
+            if end - start <= 21:
+                return None
+            slots.append((strip.crop((start, 2, end - 7, 35)), True))
+            continue
+        left = group[0]
+        icon_gaps = np.flatnonzero(np.diff(group) > 5)
+        if icon_gaps.size and 9 <= group[icon_gaps[0]] - left <= 24:
+            left = group[icon_gaps[0] + 1]
+        slots.append((strip.crop((max(0, left - 5), 0, group[-1] + 6, strip.height)), False))
+    return slots
+
+
+def modifier_ocr_canvas(slots, variant):
+    # Put each variable-width slot on its own row so OCR cannot join adjacent names.
+    canvas = Image.new("RGB", (900, 192 * MODIFIER_SLOTS))
+    for index, (crop, faint) in enumerate(slots):
+        scale = 3
+        luminance = np.asarray(crop.convert("L"), dtype=np.float32)
+        if faint:
+            luminance = np.clip((np.asarray(crop, dtype=np.int16)[:, :, 1] - 54) * 8, 0, 255)
+            scale = 5
+        elif variant == "binary":
+            luminance = (luminance > 120) * 255
+        elif variant == "contrast":
+            luminance = np.clip((luminance - 80) * 2.8, 0, 255)
+        text = Image.fromarray(luminance.astype(np.uint8))
+        canvas.paste(text.resize((text.width * scale, text.height * scale), Image.Resampling.LANCZOS),
+                     (8, index * 192 + 8))
+    return canvas
+
+
+def enlarged_faint_modifier(crop):
+    # Read a faint slot on its own and keep the neighboring icon out of the crop.
+    pixels = np.asarray(crop, dtype=np.int16)[:, :-14, 1]
+    img = Image.fromarray(np.clip((pixels - 54) * 8, 0, 255).astype(np.uint8))
+    canvas = Image.new("L", (img.width * 5 + 32, img.height * 5 + 32))
+    canvas.paste(img.resize((img.width * 5, img.height * 5), Image.Resampling.LANCZOS), (16, 16))
+    return canvas
+
+
+def modifier_slot_text(lines):
+    slots = [[] for _ in range(MODIFIER_SLOTS)]
+    for line in lines:
+        index = int(line["y"] * MODIFIER_SLOTS)
+        if 0 <= index < len(slots):
+            slots[index].append(line["text"])
+    return [texts[0] if len(texts) == 1 else "" for texts in slots]
+
+
+def confirmation_window(default, samples, initial_confirmation):
+    if samples:
+        estimate = max(default * 0.75, max(samples) * 1.5 + 2)
+    else:
+        estimate = max(default, initial_confirmation * 3 + 2)
+    return min(default * 1.5, estimate)
+
+
 def has_unseen_badge(image, index):
     x = BADGE_CENTERS[index]
-    crop = image.crop((x - 16, 177, x + 16, 209)).convert("RGB")
+    crop = centered_panel_crop(image, (x - 16, 177, x + 16, 209)).convert("RGB")
+    crop = crop.resize((32, 32), Image.Resampling.LANCZOS)
     red, green, blue = np.asarray(crop, dtype=np.int16).transpose(2, 0, 1)
     gold = (red >= 170) & (green >= 110) & (red >= green) & (green >= blue + 32)
     dark = (red < 100) & (green < 85) & (blue < 75)
@@ -191,6 +271,8 @@ class Run:
         self.mouse_idle_seconds = mouse_idle_seconds
         self.idle_timeout_seconds = idle_timeout_seconds
         self.page_reader = None
+        self.transition_times = {} if live_ocr is not None else None
+        self.initial_confirmation = None
         if live_ocr is not None:
             self.page_reader = PageReader(
                 lambda canvas: self.read_page_labels(canvas, live_ocr, catalog), term_key, self.event)
@@ -222,15 +304,11 @@ class Run:
         width, height = geometry["size"]
         if pixels.shape[:2] != (height, width) or int(pixels.max()) < 8:
             raise RuntimeError("截图尺寸与客户区不一致或截图为黑帧。")
-        content_height = round(width * SIZE[1] / SIZE[0])
-        top = (height - content_height) // 2
-        if top < 0 or height - content_height > height * 0.15:
-            raise RuntimeError("客户区比例与参考画面不一致。")
-        if top and (pixels[:top].max() > 10 or pixels[top + content_height:].max() > 10):
-            raise RuntimeError("当前是非 16:9 的有效画面，请使用 16:9 游戏窗口再试。")
-        geometry["content"] = (top, width, content_height)
-        image = Image.fromarray(pixels[top:top + content_height, :, ::-1])
-        return image.resize(SIZE, Image.Resampling.LANCZOS), geometry
+        geometry["content"] = probe.content_viewport(pixels)
+        top, _, content_height = geometry["content"]
+        image = Image.fromarray(pixels[top:top + content_height, :, ::-1]).resize(SIZE, Image.Resampling.LANCZOS)
+        image.info["center_y_scale"] = round(width * SIZE[1] / SIZE[0]) / content_height
+        return image, geometry
 
     def matches(self, image, page):
         if page == "confirm_ready":
@@ -269,13 +347,15 @@ class Run:
             image, geometry = self.live_frame()
             matches = [page for page in pages if self.matches(image, page)]
             current = matches[0] if len(matches) == 1 else None
-            if current is not None and current == previous:
+            observation = (current, geometry)
+            if current is not None and observation == previous:
                 self.event("recognized", page=current)
                 return current, image, geometry
-            previous = current
+            previous = observation
             time.sleep(0.25)
         image.save(self.root / "timeout.png")
-        raise RuntimeError(f"等待 {', '.join(pages)} 超时。")
+        self.event("page_timeout", expected=list(pages), completedRounds=self.completed_rounds)
+        raise PageTimeout(f"等待 {', '.join(pages)} 超时。")
 
     def settle(self, seconds):
         deadline = time.monotonic() + seconds
@@ -291,25 +371,41 @@ class Run:
             on_wait=lambda seconds: self.event("mouse_idle_wait", idleSeconds=seconds),
         )
 
-    def advance(self, page, point, next_pages, seconds, verify=None, *, verify_retries=0):
+    def advance(self, page, point, next_pages, seconds, verify=None, *, verify_retries=0,
+                retry_board_exit=False, allow_late_overlay=False, centered_panel=False):
         background = not getattr(self, "require_foreground", True)
         if background:
             self.wait_for_mouse_idle()
+        timings = getattr(self, "transition_times", None)
         for _ in range(verify_retries + 1):
-            _, image, geometry = self.observe((page,), 5)
+            observation_start = time.monotonic()
+            source_pages = (page, "board_overlay") if allow_late_overlay else (page,)
+            current, image, geometry = self.observe(source_pages, 5)
+            if current == "board_overlay" and allow_late_overlay:
+                self.event("late_board_overlay", previous=page, completedRounds=self.completed_rounds)
+                self.advance(*EXIT_STEPS[0], centered_panel=True)
+                self.settle(2)
+                return self.advance(page, point, next_pages, seconds, verify,
+                                    verify_retries=verify_retries, retry_board_exit=retry_board_exit)
+            if timings is not None and self.initial_confirmation is None:
+                self.initial_confirmation = time.monotonic() - observation_start
+                self.event("initial_confirmation", page=page, seconds=round(self.initial_confirmation, 3))
             verified = True if verify is None else verify(image)
             # None means OCR was inconclusive. A confirmed change stops immediately.
             if verified is not None:
                 break
         if verified is None:
+            if page == "modifiers":
+                raise RuntimeError("点击前无法复核全部敌人词条，已停在词条页。")
             raise RuntimeError("点击前无法复核全部投资卡，已停在投资页。")
         if not verified:
             raise RuntimeError("点击前页面内容发生变化，已停在当前页面。")
         action = self.input_count + 1
         image.save(self.root / f"{action:02d}-{page}-before.png")
-        x, y = point
-        top, width, height = geometry.pop("content")
-        x, y = round(x * width / SIZE[0]), top + round(y * height / SIZE[1])
+        if centered_panel:
+            point = point[0], centered_panel_y(image, point[1])
+        x, y = probe.client_point(point, geometry["content"])
+        geometry = {name: value for name, value in geometry.items() if name != "content"}
         origin = geometry["origin"]
         cursor_before = None
         if background:
@@ -326,7 +422,9 @@ class Run:
                 raise RuntimeError("鼠标正在操作，或点击前窗口、点位发生变化。")
         self.check_stop()
         self.input_count = action
+        click_start = time.monotonic()
         accepted = self.controller.post_click(x, y).wait().succeeded
+        input_seconds = time.monotonic() - click_start
         extra = {}
         if background:
             cursor_after = cursor_position()
@@ -335,17 +433,37 @@ class Run:
                 if cursor_before is not None and cursor_after is not None else None
             )
             extra = {"cursorBefore": cursor_before, "cursorAfter": cursor_after, "cursorDelta": delta}
-        self.event("input_result", action=action, page=page, point=(x, y), accepted=accepted, **extra)
+        self.event("input_result", action=action, page=page, point=(x, y), accepted=accepted,
+                   inputSeconds=round(input_seconds, 3), **extra)
         if not accepted:
             raise RuntimeError("MaaFramework 点击失败。")
         time.sleep(0.2)
-        next_page, after, _ = self.observe(next_pages, seconds)
+        transition = (page, next_pages)
+        samples = timings.get(transition, []) if timings is not None else []
+        wait_seconds = confirmation_window(seconds, samples, self.initial_confirmation) if timings is not None else seconds
+        self.event("confirmation_window", action=action, previous=page, expected=list(next_pages),
+                   seconds=round(wait_seconds, 3), previousSamples=len(samples))
+        try:
+            next_page, after, _ = self.observe(next_pages, wait_seconds)
+            if timings is not None:
+                timings[transition] = [*samples[-3:], time.monotonic() - click_start]
+        except PageTimeout:
+            if not retry_board_exit:
+                raise
+            next_page, after, _ = self.observe(("abandon", "board"), 5)
+            if next_page == "board":
+                self.event("board_exit_retry", action=action, page=next_page,
+                           completedRounds=self.completed_rounds)
+                return self.advance(page, point, next_pages, seconds,
+                                    verify=lambda frame: not self.matches(frame, "abandon"))
         after.save(self.root / f"{action:02d}-{next_page}-after.png")
-        self.event("page_confirmed", action=action, previous=page, page=next_page)
+        self.event("page_confirmed", action=action, previous=page, page=next_page,
+                   confirmationSeconds=round(time.monotonic() - click_start, 3))
         return next_page
 
     def stop_on_modifier_hit(self, ocr, catalog, target):
-        if target and target not in json.loads(catalog.read_text(encoding="utf-8-sig"))["modifiers"]:
+        names = {term_key(name): name for name in json.loads(catalog.read_text(encoding="utf-8-sig"))["modifiers"]}
+        if target and term_key(target) not in names:
             raise ValueError("指定的目标词缀不在词库中。")
         start, _, _ = self.observe(("home", "mode", "difficulty", "modifiers"), 6)
         for step in STEPS[:3]:
@@ -355,28 +473,49 @@ class Run:
         previous = []
         for index in range(1, 6):
             _, image, _ = self.observe(("modifiers",), 6)
-            result = self.modifier_ocr(ocr, catalog, image, str(index))
-            matched = sorted(result["matched"])
-            if matched and matched == previous and (not target or target in matched):
+            matched = self.modifier_ocr(ocr, catalog, image, str(index), names)
+            if matched and matched == previous and (not target or names[term_key(target)] in matched):
                 self.event("matched_stop", matched=matched, target=target, inputs=self.input_count)
                 return
             previous = matched
         raise RuntimeError("五次 OCR 内未获得连续两帧一致的目标命中，已停在词条页。")
 
-    def modifier_ocr(self, ocr, catalog, image, frame):
+    def modifier_ocr(self, ocr, catalog, image, frame, names):
         image.save(self.root / f"modifiers-{frame}.png")
-        strip = self.root / f"modifier-strip-{frame}.png"
-        image.crop((250, 795, 900, 845)).resize((1950, 150), Image.Resampling.LANCZOS).save(strip)
-        result = read_ocr(ocr, catalog, strip)
-        self.event("modifier_ocr", frame=frame, **result)
-        return result
+        slots = modifier_slot_crops(image)
+        if slots is None:
+            self.event("modifier_ocr", frame=frame, raw=[], matched=[])
+            return None
+        faint_text = {}
+        for variant in ("contrast", "binary", "grayscale"):
+            canvas = modifier_ocr_canvas(slots, variant)
+            path = self.root / f"modifier-slots-{frame}-{variant}.png"
+            canvas.save(path)
+            self.check_stop()
+            raw = modifier_slot_text(read_ocr(ocr, catalog, path, "page")["lines"])
+            self.check_stop()
+            for index, (crop, faint) in enumerate(slots):
+                if not faint or term_key(raw[index]) in names:
+                    continue
+                if index not in faint_text:
+                    slot_path = self.root / f"modifier-slot-{frame}-{index + 1}.png"
+                    enlarged_faint_modifier(crop).save(slot_path)
+                    lines = read_ocr(ocr, catalog, slot_path, "page")["lines"]
+                    self.check_stop()
+                    faint_text[index] = lines[0]["text"] if len(lines) == 1 else ""
+                if term_key(faint_text[index]) in names:
+                    raw[index] = faint_text[index]
+            matched = confirmed_modifiers(raw, names)
+            self.event("modifier_ocr", frame=frame, variant=variant, raw=raw, matched=matched or [])
+            if matched is not None:
+                return matched
+        return None
 
     def read_modifiers(self, ocr, catalog, names):
         previous = None
         for attempt in range(1, 6):
             _, image, _ = self.observe(("modifiers",), 6)
-            result = self.modifier_ocr(ocr, catalog, image, f"{self.round}-{attempt}")
-            current = confirmed_modifiers(result["raw"], names)
+            current = self.modifier_ocr(ocr, catalog, image, f"{self.round}-{attempt}", names)
             if current is not None and current == previous:
                 return current
             previous = current
@@ -384,7 +523,7 @@ class Run:
 
     def recognize_investments(self, ocr, catalog, image, label):
         strip = self.root / f"{label}-titles.png"
-        image.crop((180, 309, 1420, 341)).resize((2480, 64), Image.Resampling.LANCZOS).save(strip)
+        centered_panel_crop(image, (180, 309, 1420, 341)).resize((2480, 64), Image.Resampling.LANCZOS).save(strip)
         result = self.investment_ocr(ocr, catalog, strip)
         if len(result["raw"]) != len(TITLES):
             return {**result, "matched": []}
@@ -396,7 +535,7 @@ class Run:
         for index, (line, (x, _)) in enumerate(zip(result["raw"], CARD_POINTS)):
             name = known.get(term_key(line))
             if name is None:
-                crop = ImageOps.autocontrast(image.crop((x - 60, 313, x + 62, 340)).convert("L"))
+                crop = ImageOps.autocontrast(centered_panel_crop(image, (x - 60, 313, x + 62, 340)).convert("L"))
                 detail = self.root / f"{label}-title-{index}.png"
                 crop.resize((crop.width * 3, crop.height * 3), Image.Resampling.LANCZOS).save(detail)
                 retried = self.investment_ocr(ocr, catalog, detail)
@@ -571,10 +710,10 @@ class Run:
                     return self.opening_outcome("matched", "modifiers", modifiers=modifiers)
 
                 def verify_modifiers(image):
-                    result = self.modifier_ocr(ocr, catalog, image, f"{self.round}-click")
-                    return confirmed_modifiers(result["raw"], modifier_names) == modifiers
+                    current = self.modifier_ocr(ocr, catalog, image, f"{self.round}-click", modifier_names)
+                    return None if current is None else current == modifiers
 
-            self.advance(*STEPS[3], verify=verify_modifiers)
+            self.advance(*STEPS[3], verify=verify_modifiers, verify_retries=2 if verify_modifiers else 0)
             self.advance(*STEPS[4])
             if modifier_match:
                 investment = self.check_investments(ocr, catalog, targets)
@@ -601,7 +740,9 @@ class Run:
     def return_home(self, page):
         exit_index = next(i for i, step in enumerate(EXIT_STEPS) if step[0] == page)
         for step in EXIT_STEPS[exit_index:]:
-            self.advance(*step)
+            retry_board_exit = step[0] == "board" and self.require_foreground and self.page_reader is not None
+            self.advance(*step, retry_board_exit=retry_board_exit, allow_late_overlay=step[0] == "board",
+                         centered_panel=step[0] != "board")
             if step[0] == "board_overlay":
                 self.settle(2)
         self.completed_rounds += 1
@@ -617,14 +758,15 @@ class Run:
 
     def confirm_investment(self, index, verify, *, verify_retries=0):
         self.advance("investment", CARD_POINTS[index], ("confirm_ready",), 8,
-                     verify=verify, verify_retries=verify_retries)
+                     verify=verify, verify_retries=verify_retries, centered_panel=True)
         self.advance("confirm_ready", (900, 821), ("board_overlay", "board"), 20)
         self.settle(3)
         page, _, _ = self.observe(("board_overlay", "board"), 5)
         return page
 
     def ordinary_card(self, image, box):
-        title = patch(image, box) > 205
+        crop = centered_panel_crop(image, box).convert("L")
+        title = np.asarray(crop.resize((box[2] - box[0], box[3] - box[1]), Image.Resampling.LANCZOS)) > 205
         if not title.any():
             return False
         for reference in self.ordinary_titles:

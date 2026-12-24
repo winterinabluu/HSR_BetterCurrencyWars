@@ -1,11 +1,18 @@
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
-from unittest.mock import Mock
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageDraw
 
-from live_smoke import CARD_POINTS, Run, STEPS, confirmed_modifiers, term_key, wait_mouse_idle
-from page_reader import PageReader
+import probe
+from live_smoke import (BACKGROUND_CAPTURE_METHOD, BACKGROUND_INPUT_METHOD, CARD_POINTS, EXIT_STEPS,
+                        PageTimeout, Run, STEPS, confirmation_window, confirmed_modifiers, main,
+                        modifier_slot_crops, modifier_slot_text, term_key, wait_mouse_idle)
+from page_reader import PageReader, centered_panel_y
 
 
 MODIFIERS = ("第一位面强化", "沉重脚步", "同步行动", "首领强化")
@@ -27,6 +34,55 @@ class OpeningFlowTests(unittest.TestCase):
     def opening(self, *, required=(), excluded=(), require_all=False, targets=(), rounds=1):
         return self.run.run_openings("ocr", "catalog", self.names, set(required), set(excluded),
                                      require_all, set(targets), rounds, {"蓝海"})
+
+    def test_content_viewport_maps_full_and_letterboxed_frames(self):
+        wide = np.full((900, 1600, 3), 32, dtype=np.uint8)
+        taller = np.full((1000, 1600, 3), 32, dtype=np.uint8)
+        letterboxed = taller.copy()
+        letterboxed[:50] = letterboxed[-50:] = 0
+        other_ratio = np.full((960, 1600, 3), 32, dtype=np.uint8)
+        for frame, viewport, point in [
+            (wide, (0, 1600, 900), (1323, 810)),
+            (taller, (0, 1600, 1000), (1323, 900)),
+            (letterboxed, (50, 1600, 900), (1323, 860)),
+        ]:
+            self.assertEqual(probe.content_viewport(frame), viewport)
+            self.assertEqual(probe.client_point((1323, 810), viewport), point)
+        with self.assertRaises(RuntimeError):
+            probe.content_viewport(other_ratio)
+
+    def test_centered_panel_scales_around_midpoint(self):
+        with Image.new("RGB", (1600, 900)) as frame:
+            self.assertEqual(centered_panel_y(frame, 327), 327)
+            frame.info["center_y_scale"] = 0.9
+            self.assertEqual(centered_panel_y(frame, 327), 339)
+            self.assertEqual(centered_panel_y(frame, 620), 603)
+
+    def test_capture_option_keeps_the_expected_input_and_foreground_policy(self):
+        for flags, capture, input_method, foreground in (
+            ([], probe.CAPTURE_METHOD, probe.INPUT_METHOD, True),
+            (["--frame-pool"], BACKGROUND_CAPTURE_METHOD, probe.INPUT_METHOD, True),
+            (["--background"], BACKGROUND_CAPTURE_METHOD, BACKGROUND_INPUT_METHOD, False),
+        ):
+            with self.subTest(flags=flags), TemporaryDirectory() as root:
+                args = ["live_smoke.py", "--opening-ocr", "ocr.dll", "--diagnostics-root", root,
+                        "--target-modifier", "忍无可忍", *flags]
+                with (
+                    patch("sys.argv", args),
+                    patch("live_smoke.probe.Library.version", return_value=probe.MAA_VERSION),
+                    patch("live_smoke.probe.set_dpi_context", return_value=True),
+                    patch("live_smoke.probe.star_rail_windows", return_value={1: {"pid": 2}}),
+                    patch("live_smoke.probe.activate_game") as activate,
+                    patch("live_smoke.Run") as runner,
+                    redirect_stdout(StringIO()),
+                ):
+                    runner.return_value.run_openings.return_value = {"outcome": "matched"}
+                    runner.return_value.input_count = runner.return_value.completed_rounds = 0
+                    self.assertEqual(main(), 0)
+                    self.assertEqual(runner.call_args.args[5], capture)
+                    self.assertEqual(runner.call_args.kwargs["input_method"], input_method)
+                    self.assertEqual(runner.call_args.kwargs["require_foreground"], foreground)
+                    self.assertEqual(activate.called, foreground)
 
     def test_any_modifier_match_stops_before_next_page(self):
         result = self.opening(required=("同步行动", "战争边疆"))
@@ -126,11 +182,123 @@ class OpeningFlowTests(unittest.TestCase):
         self.assertEqual(self.run.advance.call_count, 3)
         self.run.read_investments.assert_not_called()
 
+    def test_board_exit_retry_only_when_board_is_confirmed_again(self):
+        step = next(step for step in EXIT_STEPS if step[0] == "board")
+        unchanged = PageTimeout("等待 abandon 超时。")
+        unknown = PageTimeout("无法确认当前页面。")
+        scenarios = [
+            ("normal", ["abandon"], 1, None),
+            ("late_dialog", [unchanged, "abandon"], 1, None),
+            ("retry_success", [unchanged, "board", "board", "abandon"], 2, None),
+            ("retry_failed", [unchanged, "board", "board", unchanged], 2, unchanged),
+            ("unknown_page", [unchanged, unknown], 1, unknown),
+        ]
+        geometry = {"origin": (0, 0), "size": (1600, 900)}
+        for label, observations, clicks, error in scenarios:
+            with self.subTest(label=label):
+                run = Run.__new__(Run)
+                run.root = Path(".")
+                run.hwnd, run.pid = 1, 2
+                run.input_count = run.completed_rounds = 0
+                run.check_stop = Mock()
+                run.event = Mock()
+                run.matches = Mock(return_value=False)
+                run.controller = Mock()
+                frames = [
+                    entry if isinstance(entry, RuntimeError)
+                    else (entry, Mock(), {**geometry, "content": (0, 1600, 900)})
+                    for entry in ["board", *observations]
+                ]
+                run.observe = Mock(side_effect=frames)
+                with (
+                    patch("live_smoke.KEY_STATE", return_value=0),
+                    patch("live_smoke.probe.window_from_point", return_value=run.hwnd),
+                    patch("live_smoke.probe.root_window", return_value=run.hwnd),
+                    patch("live_smoke.probe.client_geometry", return_value=geometry),
+                    patch("live_smoke.time.sleep"),
+                ):
+                    if error is None:
+                        self.assertEqual(run.advance(*step, retry_board_exit=True), "abandon")
+                    else:
+                        with self.assertRaises(PageTimeout) as raised:
+                            run.advance(*step, retry_board_exit=True)
+                        self.assertIs(raised.exception, error)
+                self.assertEqual(run.controller.post_click.call_count, clicks)
+                self.assertEqual({call.args for call in run.controller.post_click.call_args_list}, {step[1]})
+                if label == "retry_success":
+                    self.assertEqual(run.observe.call_args_list[2].args[0], ("abandon", "board"))
+                    run.event.assert_any_call("board_exit_retry", action=1, page="board", completedRounds=0)
+                    run.matches.assert_called_once_with(frames[3][1], "abandon")
+
+    def test_late_overlay_is_dismissed_once_before_board_exit(self):
+        overlay_step, board_step = EXIT_STEPS[:2]
+        geometry = {"origin": (0, 0), "size": (1600, 900)}
+        unresolved = PageTimeout("等待 board 超时。")
+        for outcome in ("abandon", unresolved):
+            with self.subTest(outcome=outcome):
+                run = Run.__new__(Run)
+                run.root = Path(".")
+                run.hwnd = run.pid = 1
+                run.input_count = run.completed_rounds = 0
+                run.event = run.check_stop = run.settle = Mock()
+                run.controller = Mock()
+                image = Mock(height=900, info={})
+                states = ["board_overlay", "board_overlay", "board"]
+                states += ["board", outcome] if outcome == "abandon" else [outcome]
+                run.observe = Mock(side_effect=[
+                    entry if isinstance(entry, PageTimeout)
+                    else (entry, image, {**geometry, "content": (0, 1600, 900)})
+                    for entry in states
+                ])
+                with (
+                    patch("live_smoke.KEY_STATE", return_value=0),
+                    patch("live_smoke.probe.window_from_point", return_value=run.hwnd),
+                    patch("live_smoke.probe.root_window", return_value=run.hwnd),
+                    patch("live_smoke.probe.client_geometry", return_value=geometry),
+                    patch("live_smoke.time.sleep"),
+                ):
+                    if outcome == "abandon":
+                        self.assertEqual(run.advance(*board_step, allow_late_overlay=True), "abandon")
+                    else:
+                        with self.assertRaises(PageTimeout):
+                            run.advance(*board_step, allow_late_overlay=True)
+                self.assertEqual(run.observe.call_args_list[0].args[0], ("board", "board_overlay"))
+                clicks = [call.args for call in run.controller.post_click.call_args_list]
+                self.assertEqual(clicks, [overlay_step[1], board_step[1]] if outcome == "abandon" else [overlay_step[1]])
+                run.event.assert_any_call("late_board_overlay", previous="board", completedRounds=0)
+
     def test_modifier_read_requires_four_known_slots_and_accepts_observed_icons(self):
         raw = ["第 一 位 面 强 化", "！ 沉 重 脚 步", "之 同 步 行 动", "會 首 领 强 化"]
         self.assertEqual(confirmed_modifiers(raw, self.names), tuple(sorted(MODIFIERS)))
         self.assertIsNone(confirmed_modifiers(raw[:3], self.names))
         self.assertIsNone(confirmed_modifiers([*raw[:3], "未知首领强化"], self.names))
+
+    def test_modifier_ocr_requires_one_line_in_each_slot(self):
+        lines = [{"text": name, "y": (index + 0.5) / 4} for index, name in enumerate(MODIFIERS)]
+        self.assertEqual(confirmed_modifiers(modifier_slot_text(lines[::-1]), self.names), tuple(sorted(MODIFIERS)))
+        self.assertIsNone(confirmed_modifiers(modifier_slot_text(lines[:3] + [lines[0]]), self.names))
+
+    def test_modifier_crops_include_faint_text_after_bright_icons(self):
+        with Image.new("RGB", (1600, 900)) as frame:
+            draw = ImageDraw.Draw(frame)
+            colors = ["white", (100, 94, 110), (95, 92, 113), "white"]
+            for x, color in zip((266, 440, 590, 740), colors):
+                draw.rectangle((x, 812, x + 15, 830), fill="white")
+                draw.rectangle((x + 24, 815, x + 104, 830), fill=color)
+            slots = modifier_slot_crops(frame)
+            self.assertEqual([faint for _, faint in slots], [False, True, True, False])
+            for index in (1, 2):
+                crop, _ = slots[index]
+                captured_colors = {color for _, color in crop.getcolors()}
+                self.assertIn(colors[index], captured_colors)
+                self.assertNotIn((255, 255, 255), captured_colors)
+
+    def test_confirmation_window_uses_startup_and_recent_timings_with_bounds(self):
+        self.assertEqual(confirmation_window(8, [], 1), 8)
+        self.assertEqual(confirmation_window(8, [], 3), 11)
+        self.assertEqual(confirmation_window(8, [2, 1], 1), 6)
+        self.assertEqual(confirmation_window(8, [2, 6], 1), 11)
+        self.assertEqual(confirmation_window(8, [40], 1), 12)
 
     def test_live_page_requires_labels_in_their_own_regions_on_each_frame(self):
         header = {"text": "货 币 战 争", "y": 0.2}
@@ -149,6 +317,35 @@ class OpeningFlowTests(unittest.TestCase):
                 self.assertFalse(reader.matches(next_frame, "home"))
             with frame.copy() as partial_frame:
                 self.assertFalse(reader.matches(partial_frame, "home"))
+
+    def test_details_accepts_observed_next_page_typo_only_with_details_title(self):
+        read = Mock()
+        reader = PageReader(read, term_key, Mock())
+        cases = [
+            ("对局未完成", "下一页", True),
+            ("对局未完成", "下首", True),
+            ("挑战失败", "下首", False),
+            ("对局未完成", "下一步", False),
+            ("", "下首", False),
+        ]
+        for title, button, expected in cases:
+            with self.subTest(title=title, button=button), Image.new("RGB", (1600, 900)) as frame:
+                read.return_value = [{"text": title, "y": 0.2}, {"text": button, "y": 0.8}]
+                self.assertEqual(reader.matches(frame, "details"), expected)
+
+    def test_board_overlay_matches_observed_split_prompt_in_button_region(self):
+        title = {"text": "本局奇遇", "y": 0.25}
+        first = {"text": "点击空", "y": 0.75}
+        second = {"text": "处继续", "y": 0.75}
+        reader = PageReader(Mock(side_effect=[
+            [title, first, second],
+            [title, first],
+            [title, first, {**second, "y": 0.25}],
+            [first, second],
+        ]), term_key, Mock())
+        for expected in (True, False, False, False):
+            with Image.new("RGB", (1600, 900)) as frame:
+                self.assertEqual(reader.matches(frame, "board_overlay"), expected)
 
     def test_wait_mouse_idle_resets_on_move_and_button_press(self):
         now = [0.0]

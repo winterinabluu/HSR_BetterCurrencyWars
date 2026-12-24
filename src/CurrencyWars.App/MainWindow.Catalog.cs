@@ -21,6 +21,7 @@ public partial class MainWindow
 
     private CatalogPreferences _catalogPreferences = new();
     private OpeningCatalog _catalog = new(0, [], []);
+    private string[] _builtInInvestments = [];
     private bool _syncing;
 
     private void LoadCatalog(OpeningSettings settings)
@@ -29,6 +30,7 @@ public partial class MainWindow
         {
             _catalog = OpeningCatalog.Parse(File.ReadAllText(
                 Path.Combine(AppContext.BaseDirectory, "Profiles", "terms.zh-CN.json")));
+            _builtInInvestments = _catalog.Investments;
             if (File.Exists(CatalogCachePath))
             {
                 var cached = OpeningCatalog.Parse(File.ReadAllText(CatalogCachePath));
@@ -64,13 +66,24 @@ public partial class MainWindow
 
     private void ApplyCatalog(OpeningSettings? settings = null)
     {
-        string[] modifiers = OpeningCatalog.Merge(_catalog.Modifiers, OpeningSettings.Parse(_catalogPreferences.CustomModifiers));
+        string[] modifiers = ModifierTerms(_catalog.Modifiers, OpeningSettings.Parse(_catalogPreferences.CustomModifiers));
         string[] investments = OpeningCatalog.Merge(_catalog.Investments, OpeningSettings.Parse(_catalogPreferences.CustomInvestments));
-        RequiredPicker.SetTerms(modifiers, settings is null ? null : OpeningSettings.Parse(settings.RequiredModifiers));
-        ExcludedPicker.SetTerms(modifiers, settings is null ? null : OpeningSettings.Parse(settings.ExcludedModifiers));
+        string[] required = settings is null ? RequiredPicker.SelectedTerms : OpeningSettings.Parse(settings.RequiredModifiers);
+        string[] excluded = settings is null ? ExcludedPicker.SelectedTerms : OpeningSettings.Parse(settings.ExcludedModifiers);
+        string[] allowedRequired = ModifierTerms(required);
+        string[] allowedExcluded = ModifierTerms(excluded);
+        RequiredPicker.SetTerms(modifiers, allowedRequired);
+        ExcludedPicker.SetTerms(modifiers, allowedExcluded);
         InvestmentPicker.SetTerms(investments, settings is null ? null : OpeningSettings.Parse(settings.TargetInvestments));
         CatalogStatus.Text = $"词条库第 {_catalog.Revision} 版 · {modifiers.Length} 个局外词条 · {investments.Length} 个投资环境";
+        if (allowedRequired.Length != required.Length || allowedExcluded.Length != excluded.Length)
+        {
+            CatalogStatus.Text += " · 已移除误选为敌人词条的投资环境";
+        }
     }
+
+    private string[] ModifierTerms(params IEnumerable<string>[] lists) =>
+        _catalog.ExcludeInvestments(OpeningCatalog.Merge(lists), _builtInInvestments);
 
     private async void SyncNow_Click(object sender, RoutedEventArgs e) => await SyncCatalogAsync();
 
@@ -100,13 +113,19 @@ public partial class MainWindow
             return;
         }
 
+        string[] allowedModifiers = ModifierTerms(modifiers);
         if (SavePreferences(_catalogPreferences with
         {
-            CustomModifiers = string.Join("\n", modifiers),
+            CustomModifiers = string.Join("\n", allowedModifiers),
             CustomInvestments = string.Join("\n", investments)
         }))
         {
+            CustomModifiersBox.Text = _catalogPreferences.CustomModifiers;
             ApplyCatalog();
+            if (allowedModifiers.Length != modifiers.Length)
+            {
+                CatalogStatus.Text += " · 投资环境请填写在投资补充栏";
+            }
         }
     }
 

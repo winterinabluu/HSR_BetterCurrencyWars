@@ -268,9 +268,10 @@ internal sealed class WindowsGameScreen : IGameScreen, IDisposable
         }
 
         double ratio = client.Width / (double)client.Height;
-        if (Math.Abs(ratio - 16.0 / 9) > 0.055)
+        bool is16By10 = Math.Abs(client.Height - client.Width * (10.0 / 16)) <= 1;
+        if (Math.Abs(ratio - 16.0 / 9) > 0.055 && !is16By10)
         {
-            reason = "已暂停 · 等待 16:9 游戏画面。";
+            reason = "已暂停 · 等待 16:9 或 16:10 游戏画面。";
             return false;
         }
 

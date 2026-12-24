@@ -20,6 +20,30 @@ from PIL import Image
 MAA_VERSION = "6.0.0"
 CAPTURE_METHOD = MaaWin32ScreencapMethodEnum.DXGI_DesktopDup_Window
 INPUT_METHOD = MaaWin32InputMethodEnum.Seize
+REFERENCE_SIZE = (1600, 900)
+
+
+def content_viewport(pixels):
+    height, width = pixels.shape[:2]
+    reference_width, reference_height = REFERENCE_SIZE
+    letterbox_height = round(width * reference_height / reference_width)
+    extra = height - letterbox_height
+    if extra == 0:
+        return 0, width, height
+    if 0 < extra <= height * 0.15:
+        top = extra // 2
+        end = top + letterbox_height
+        if (top == 0 or pixels[:top].max() <= 10) and pixels[end:].max() <= 10:
+            return top, width, letterbox_height
+    if abs(height - round(width * 10 / 16)) <= 1:
+        return 0, width, height
+    raise RuntimeError("请使用 16:9、16:10 全画幅或上下居中带黑边的 16:9 游戏画面。")
+
+
+def client_point(point, viewport):
+    x, y = point
+    top, width, height = viewport
+    return round(x * width / REFERENCE_SIZE[0]), top + round(y * height / REFERENCE_SIZE[1])
 
 
 class MonitorInfo(ct.Structure):

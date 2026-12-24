@@ -3,6 +3,16 @@
 from PIL import Image
 
 
+def centered_panel_y(image, y):
+    center = image.height / 2
+    return round(center + (y - center) * image.info.get("center_y_scale", 1))
+
+
+def centered_panel_crop(image, box):
+    left, top, right, bottom = box
+    return image.crop((left, centered_panel_y(image, top), right, centered_panel_y(image, bottom)))
+
+
 PAGE_LABELS = {
     "home": (
         ((20, 70, 440, 157), ("货币战争",)),
@@ -16,11 +26,11 @@ PAGE_LABELS = {
         ((1355, 790, 1463, 823), ("开始对局",)),
     ),
     "modifiers": (
-        ((391, 145, 577, 187), ("本场对局首领",)),
+        ((391, 145, 577, 217), ("本场对局首领",)),
         ((1117, 803, 1210, 839), ("下一步",)),
     ),
     "route": (
-        ((180, 130, 630, 340), ("位面", "第一位面")),
+        ((600, 245, 1000, 344), ("位面", "第一位面")),
         ((716, 786, 882, 820), ("点击空白处继续", "点击空白继续")),
     ),
     "investment": (
@@ -33,19 +43,19 @@ PAGE_LABELS = {
     ),
     "board": (
         ((15, 20, 570, 90), ("备战阶段",)),
-        ((1323, 803, 1386, 837), ("商店",)),
+        ((1288, 785, 1450, 855), ("商店",)),
     ),
     "abandon": (
         ((520, 345, 1090, 531), ("当前进度",)),
         ((580, 601, 705, 638), ("放弃并结算",)),
     ),
     "failed": (
-        ((600, 140, 1000, 235), ("挑战失败", "挑找失败")),
+        ((600, 140, 1000, 260), ("挑战失败", "挑找失败")),
         ((758, 729, 845, 765), ("下一步",)),
     ),
     "details": (
         ((364, 146, 502, 186), ("对局未完成",)),
-        ((755, 732, 845, 767), ("下一页",)),
+        ((755, 732, 845, 767), ("下一页", "下首")),
     ),
     "return": (
         ((500, 120, 1050, 230), ("总经济",)),
@@ -73,8 +83,10 @@ class PageReader:
     def _read(self, frame, page):
         labels = PAGE_LABELS[page]
         crops = []
-        for box, _ in labels:
-            crop = frame.crop(box).convert("RGB")
+        for index, (box, _) in enumerate(labels):
+            centered = page in ("abandon", "board_overlay", "details", "return") or (page == "failed" and index == 1)
+            crop = centered_panel_crop(frame, box) if centered else frame.crop(box)
+            crop = crop.convert("RGB")
             scale = 2 if crop.width >= 300 else 3
             crops.append(crop.resize((crop.width * scale, crop.height * scale), Image.Resampling.LANCZOS))
         gap = 32
@@ -90,6 +102,11 @@ class PageReader:
             [self.normalize(line["text"]) for line in lines if low <= line["y"] * canvas.height < high]
             for low, high in bands
         ]
+        if page == "board_overlay":
+            # The cursor can split the continue prompt into two OCR lines.
+            prompt = recognized[1]
+            if "点击空" in prompt and "处继续" in prompt:
+                prompt.append("点击空处继续")
         confirmed = all(any(text in aliases for text in texts) for (_, aliases), texts in zip(labels, recognized))
         if not confirmed:
             self.report("page_ocr_miss", page=page, labels=recognized)

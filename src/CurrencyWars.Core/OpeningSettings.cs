@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace CurrencyWars.Core;
 
 public sealed record OpeningSettings
@@ -7,7 +9,11 @@ public sealed record OpeningSettings
     public string TargetInvestments { get; init; } = "";
     public bool RequireAllModifiers { get; init; }
     public bool BackgroundMode { get; init; }
+    public bool UseForegroundFramePool { get; init; }
     public int MaxRounds { get; init; } = 20;
+
+    [JsonIgnore]
+    public bool ForegroundFramePoolEnabled => !BackgroundMode && UseForegroundFramePool;
 
     internal string[] Required => Parse(RequiredModifiers);
     internal string[] Excluded => Parse(ExcludedModifiers);

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using CurrencyWars.Core;
 
 namespace CurrencyWars.Tests;
@@ -16,6 +17,18 @@ public sealed class OpeningRunnerTests
     private static readonly ScreenText Next = Frame(("下一步", 0.50, 0.83));
     private static readonly ScreenText NextPage = Frame(("下一页", 0.50, 0.83));
     private static readonly ScreenText Return = Frame(("返回货币战争", 0.50, 0.83));
+
+    [Theory]
+    [InlineData("""{"MaxRounds":10}""", false, false)]
+    [InlineData("""{"UseForegroundFramePool":true}""", true, true)]
+    [InlineData("""{"UseForegroundFramePool":true,"BackgroundMode":true}""", true, false)]
+    public void ForegroundFramePoolIsAnExplicitCompatibilityOption(string json, bool savedChoice, bool enabled)
+    {
+        var settings = Assert.IsType<OpeningSettings>(JsonSerializer.Deserialize<OpeningSettings>(json));
+        Assert.Equal(savedChoice, settings.UseForegroundFramePool);
+        Assert.Equal(enabled, settings.ForegroundFramePoolEnabled);
+        Assert.Equal(settings, JsonSerializer.Deserialize<OpeningSettings>(JsonSerializer.Serialize(settings)));
+    }
 
     [Fact]
     public async Task ModifierOnlyHitStopsBeforeInvestment()
@@ -67,6 +80,18 @@ public sealed class OpeningRunnerTests
         Assert.Throws<InvalidDataException>(() => OpeningCatalog.Parse("""
             { "revision": 1, "modifiers": ["忍无可忍"], "investments": [] }
             """));
+    }
+
+    [Fact]
+    public void KnownInvestmentsStayOutOfEnemyModifierChoices()
+    {
+        const string invitation = "梦境交织邀请";
+        var catalog = new OpeningCatalog(4, ["忍无可忍", invitation], ["英雄登场"]);
+        string[] modifiers = OpeningCatalog.Merge(catalog.Modifiers, ["梦境 交织邀请", "自定义词条"],
+            ["英雄登场", "历史选择"]);
+
+        Assert.Equal(["忍无可忍", "自定义词条", "历史选择"], catalog.ExcludeInvestments(modifiers, [invitation]));
+        Assert.Equal([invitation, "英雄登场"], OpeningCatalog.Merge([invitation], catalog.Investments));
     }
 
     [Fact]

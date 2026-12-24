@@ -50,7 +50,7 @@ $ocr = 'tools/maa-probe/OcrProbe/bin/Debug/net10.0-windows10.0.19041.0/OcrProbe.
 & $probePython -X utf8 tools/maa-probe/live_smoke.py artifacts/maa-live-samples.json --modifier-ocr $ocr
 ```
 
-远程会话若无法使用 DXGI，可加 `--frame-pool` 单独测试截图后端，依然使用前台输入。试跑支持标准 16:9 画面，以及在较高客户区内上下居中的 16:9 画面，后一种需要上下黑边校验通过。
+试跑支持 16:9、16:10 全画幅，以及在较高客户区内上下居中的 16:9 画面。检测到上下黑边时优先按实际内容区映射。16:10 保留整帧，投资卡和居中结算面板按中心位置校正。若 DXGI 无法抓帧，可在 WPF 中勾选「前台兼容抓帧（FramePool · 测试版）」，也可在命令行指定 `--frame-pool`，继续使用前台输入和窗口检查。实际 Windows 远程桌面会话仍待验收。
 
 ### 投资目标与刷新
 

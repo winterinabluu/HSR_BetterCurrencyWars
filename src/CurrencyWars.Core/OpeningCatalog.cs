@@ -18,6 +18,13 @@ public sealed record OpeningCatalog(int Revision, string[] Modifiers, string[] I
     public static string[] Merge(params IEnumerable<string>[] lists) =>
         lists.SelectMany(terms => terms).DistinctBy(ScreenText.Normalize).ToArray();
 
+    public string[] ExcludeInvestments(IEnumerable<string> modifiers, IEnumerable<string> builtInInvestments)
+    {
+        var knownInvestments = Investments.Concat(builtInInvestments)
+            .Select(ScreenText.Normalize).ToHashSet(StringComparer.Ordinal);
+        return modifiers.Where(term => !knownInvestments.Contains(ScreenText.Normalize(term))).ToArray();
+    }
+
     private static bool IsValid(string[]? entries) => entries is { Length: > 0 and <= 2000 }
         && entries.All(term => term is { Length: > 0 and <= 80 } && ScreenText.Normalize(term).Length > 0);
 }

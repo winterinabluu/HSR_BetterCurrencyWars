@@ -60,6 +60,10 @@ internal static class MaaOpeningProcess
         {
             start.ArgumentList.Add("--background");
         }
+        else if (settings.ForegroundFramePoolEnabled)
+        {
+            start.ArgumentList.Add("--frame-pool");
+        }
         // Keep imports scoped to the packaged script and its Python environment.
         start.Environment.Remove("PYTHONPATH");
         start.Environment.Remove("PYTHONHOME");
@@ -164,6 +168,9 @@ internal static class MaaOpeningProcess
                         break;
                     case "mouse_idle_wait":
                         report("检测到鼠标活动中，等待静止后继续点击。");
+                        break;
+                    case "board_exit_retry":
+                        report($"第 {row.GetProperty("round").GetInt32()} 轮 · 仍在备战页，重试打开放弃确认框。");
                         break;
                     case "page_confirmed":
                         report($"第 {row.GetProperty("round").GetInt32()} 轮 · {PageLabel(Text(row, "page"))}");
