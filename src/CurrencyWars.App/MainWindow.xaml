@@ -31,6 +31,7 @@
                                  Style="{StaticResource NavigationItem}" Margin="0,0,4,4"/>
                     <RadioButton x:Name="DiagnosticsTab" GroupName="Workbench" Content="运行诊断"
                                  Checked="DiagnosticsTab_Checked" Style="{StaticResource NavigationItem}" Margin="0,0,4,4"/>
+                    <Button x:Name="UpdateButton" Content="检查更新" Click="CheckUpdate_Click" Margin="0,0,4,4"/>
                 </WrapPanel>
             </StackPanel>
         </Border>

@@ -12,8 +12,7 @@ namespace CurrencyWars.App;
 public partial class MainWindow : Window
 {
     private const int StopHotKeyId = 1;
-    private static readonly string DataDirectory = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BetterCurrencyWars");
+    private static readonly string DataDirectory = App.DataDirectory;
     private static readonly string SettingsPath = Path.Combine(DataDirectory, "settings.json");
     private static readonly string DiagnosticDirectory = Path.Combine(DataDirectory, "diagnostics");
     private CancellationTokenSource? _run;
@@ -94,7 +93,7 @@ public partial class MainWindow : Window
 
     private async Task RunAsync(OpeningSettings? settings)
     {
-        if (_run is not null)
+        if (_run is not null || _updateOperation is not null)
         {
             return;
         }
@@ -262,6 +261,13 @@ public partial class MainWindow : Window
             RequestStop();
             return;
         }
+        if (_updateOperation is not null)
+        {
+            e.Cancel = true;
+            _closeAfterUpdate = true;
+            _updateOperation.Cancel();
+            return;
+        }
 
         _closing = true;
         ReleaseHotKey(new WindowInteropHelper(this).Handle);
@@ -279,8 +285,9 @@ public partial class MainWindow : Window
 
     private void SetRunning(bool running)
     {
-        StartButton.IsEnabled = !running;
-        InspectButton.IsEnabled = !running;
+        StartButton.IsEnabled = !running && _updateOperation is null;
+        InspectButton.IsEnabled = !running && _updateOperation is null;
+        UpdateButton.IsEnabled = !running && _updateOperation is null;
         SettingsPanel.IsEnabled = !running;
         CatalogPanel.IsEnabled = !running;
         StopButton.IsEnabled = running;
