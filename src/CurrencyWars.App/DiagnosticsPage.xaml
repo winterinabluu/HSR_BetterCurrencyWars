@@ -1,0 +1,52 @@
+<UserControl x:Class="CurrencyWars.App.DiagnosticsPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="20,18,20,20">
+            <TextBlock Text="运行诊断" FontSize="27" FontWeight="SemiBold"/>
+            <TextBlock Text="查看本机保存的运行记录和截图。" Style="{StaticResource Hint}" Margin="0,4,0,16"/>
+            <Border Style="{StaticResource Card}">
+                <StackPanel>
+                    <Label Content="诊断会话" Target="{Binding ElementName=Sessions}"/>
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right" Content="打开目录" Click="OpenFolder_Click"/>
+                        <Button DockPanel.Dock="Right" Content="刷新" Click="Refresh_Click" Margin="0,0,6,0"/>
+                        <ComboBox x:Name="Sessions" MinHeight="34" Margin="0,0,8,0" DisplayMemberPath="Label"
+                                  SelectionChanged="Session_Changed"/>
+                    </DockPanel>
+                    <TextBlock x:Name="SummaryText" TextWrapping="Wrap" Foreground="{StaticResource Accent}" Margin="0,10,0,0"/>
+                    <Label Content="动作与换页" Target="{Binding ElementName=Actions}" Margin="0,14,0,0"/>
+                    <ListBox x:Name="Actions" MaxHeight="146" MinHeight="44"
+                             Background="{StaticResource Inset}" Foreground="{StaticResource Ink}" BorderBrush="{StaticResource Edge}"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled" SelectionChanged="Action_Changed">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+                                <Setter Property="Padding" Value="6,4"/>
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                                <Setter Property="ToolTip" Value="{Binding Label}"/>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <TextBlock Text="{Binding Label}" TextWrapping="Wrap"/>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </StackPanel>
+            </Border>
+            <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+                <StackPanel>
+                    <Label Content="诊断截图" Target="{Binding ElementName=Frames}"/>
+                    <ComboBox x:Name="Frames" SelectionChanged="Frame_Changed" MinHeight="34"/>
+                    <TextBlock x:Name="FrameInfo" Style="{StaticResource Hint}" Margin="0,7,0,8"/>
+                    <Viewbox StretchDirection="DownOnly" MaxHeight="480" HorizontalAlignment="Center">
+                        <Grid x:Name="FrameSurface">
+                            <Image x:Name="PreviewImage" AutomationProperties.Name="本机诊断截图"/>
+                            <Canvas x:Name="Overlay" IsHitTestVisible="False"/>
+                        </Grid>
+                    </Viewbox>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

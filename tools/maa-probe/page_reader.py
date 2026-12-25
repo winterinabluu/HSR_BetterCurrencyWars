@@ -16,7 +16,7 @@ def centered_panel_crop(image, box):
 PAGE_LABELS = {
     "home": (
         ((20, 70, 440, 157), ("货币战争",)),
-        ((1205, 788, 1441, 834), ("开始货币战争",)),
+        ((1205, 788, 1441, 834), ("开始货币战争", "开始货币找争")),
     ),
     "mode": (
         ((67, 168, 191, 209), ("标准博弈",)),
@@ -64,6 +64,15 @@ PAGE_LABELS = {
 }
 
 
+def page_label_regions(frame, page):
+    for index, (box, aliases) in enumerate(PAGE_LABELS.get(page, ())):
+        centered = page in ("abandon", "board_overlay", "details", "return") or (page == "failed" and index == 1)
+        if centered:
+            left, top, right, bottom = box
+            box = left, centered_panel_y(frame, top), right, centered_panel_y(frame, bottom)
+        yield box, aliases
+
+
 class PageReader:
     def __init__(self, read, normalize, report):
         self.read = read
@@ -81,12 +90,10 @@ class PageReader:
         return self.results[page]
 
     def _read(self, frame, page):
-        labels = PAGE_LABELS[page]
+        labels = tuple(page_label_regions(frame, page))
         crops = []
-        for index, (box, _) in enumerate(labels):
-            centered = page in ("abandon", "board_overlay", "details", "return") or (page == "failed" and index == 1)
-            crop = centered_panel_crop(frame, box) if centered else frame.crop(box)
-            crop = crop.convert("RGB")
+        for box, _ in labels:
+            crop = frame.crop(box).convert("RGB")
             scale = 2 if crop.width >= 300 else 3
             crops.append(crop.resize((crop.width * scale, crop.height * scale), Image.Resampling.LANCZOS))
         gap = 32

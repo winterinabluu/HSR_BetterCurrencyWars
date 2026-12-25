@@ -2,18 +2,21 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <Grid>
-        <ToggleButton x:Name="PickerToggle" MinHeight="32" Padding="8,4"
-                      HorizontalContentAlignment="Stretch" Background="White" BorderBrush="#BBC5D3">
+        <ToggleButton x:Name="PickerToggle" Style="{StaticResource ActionControl}"
+                      AutomationProperties.Name="{Binding Path=(AutomationProperties.Name), RelativeSource={RelativeSource AncestorType=UserControl}}"
+                      HorizontalContentAlignment="Stretch">
             <DockPanel>
-                <TextBlock DockPanel.Dock="Right" Text="▾" Margin="8,0,0,0"/>
+                <TextBlock DockPanel.Dock="Right" Text="▾" Foreground="{StaticResource Accent}" Margin="8,0,0,0"/>
                 <TextBlock x:Name="Summary" TextTrimming="CharacterEllipsis" Text="请选择"/>
             </DockPanel>
         </ToggleButton>
         <Popup PlacementTarget="{Binding ElementName=PickerToggle}" Placement="Bottom"
                IsOpen="{Binding IsChecked, ElementName=PickerToggle, Mode=TwoWay}" StaysOpen="False"
                Opened="PickerOpened">
-            <Border Background="White" BorderThickness="1" BorderBrush="#BBC5D3" Padding="8"
-                    Width="{Binding ActualWidth, ElementName=PickerToggle}">
+            <Border Style="{StaticResource Card}" Background="{StaticResource Inset}" Padding="10"
+                    TextElement.Foreground="{StaticResource Ink}"
+                    Width="{Binding ActualWidth, ElementName=PickerToggle}" KeyboardNavigation.TabNavigation="Cycle"
+                    PreviewKeyDown="PickerKeyDown">
                 <StackPanel>
                     <TextBox x:Name="Search" TextChanged="SearchChanged"
                              AutomationProperties.Name="搜索词条" ToolTip="搜索词条" Margin="0,0,0,6"/>
@@ -27,8 +30,20 @@
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
                     </ScrollViewer>
+                    <TextBlock Text="没有匹配的词条">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock" BasedOn="{StaticResource Hint}">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding HasItems, ElementName=Choices}" Value="False">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
                     <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-                        <Button Content="清空已选" Click="ClearSelected"/>
+                        <Button Content="清空已选" Click="ClearSelected" Margin="0,0,8,0"/>
                         <Button Content="完成" Click="AcceptSelection"/>
                     </StackPanel>
                 </StackPanel>

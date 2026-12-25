@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
+using System.Windows.Input;
 using CurrencyWars.Core;
 
 namespace CurrencyWars.App;
@@ -52,7 +53,18 @@ public partial class TermPicker : UserControl
         UpdateSummary();
     }
 
-    private void AcceptSelection(object sender, RoutedEventArgs e)
+    private void PickerKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            ClosePicker();
+            e.Handled = true;
+        }
+    }
+
+    private void AcceptSelection(object sender, RoutedEventArgs e) => ClosePicker();
+
+    private void ClosePicker()
     {
         PickerToggle.IsChecked = false;
         PickerToggle.Focus();

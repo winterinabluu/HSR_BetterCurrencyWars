@@ -2,91 +2,177 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:CurrencyWars.App"
-        Title="货币战争 · 开局助手" Width="620" Height="705"
-        MinWidth="440" MinHeight="420" WindowStartupLocation="CenterScreen"
-        FontFamily="Microsoft YaHei UI" FontSize="14" Background="#F3F5F8" Foreground="#1A2535">
+        Title="货币战争 · 开局助手" Width="1120" Height="730"
+        MinWidth="440" MinHeight="410" WindowStartupLocation="CenterScreen"
+        FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="14" Foreground="{StaticResource Ink}"
+        SizeChanged="Workbench_SizeChanged">
     <Window.Resources>
-        <Style TargetType="TextBox">
-            <Setter Property="Padding" Value="8,4"/>
-            <Setter Property="BorderBrush" Value="#BBC5D3"/>
-            <Setter Property="MinHeight" Value="32"/>
-        </Style>
-        <Style TargetType="Button">
-            <Setter Property="Padding" Value="13,5"/>
-            <Setter Property="MinHeight" Value="32"/>
-            <Setter Property="Margin" Value="0,0,8,0"/>
-        </Style>
-        <Style TargetType="Label">
-            <Setter Property="Padding" Value="0,0,0,5"/>
-        </Style>
+        <BooleanToVisibilityConverter x:Key="VisibleWhenSelected"/>
     </Window.Resources>
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="25,22">
-            <TextBlock Text="货币战争开局助手" FontSize="25" FontWeight="SemiBold"/>
-            <TextBlock Margin="0,7,0,17" Text="在游戏打开「开始货币战争」入口，工具启动后会尝试激活游戏。"
-                       TextWrapping="Wrap" Foreground="#49596D"/>
-            <Border Background="White" CornerRadius="10" Padding="16" BorderBrush="#D7DEE8" BorderThickness="1">
-                <StackPanel x:Name="SettingsPanel">
-                    <Label Content="目标词条" Target="{Binding ElementName=RequiredPicker}"/>
-                    <local:TermPicker x:Name="RequiredPicker"/>
-                    <CheckBox x:Name="AllBox" Margin="0,7,0,13" Content="目标词条须全部命中"/>
-                    <Label Content="排除词条" Target="{Binding ElementName=ExcludedPicker}"/>
-                    <local:TermPicker x:Name="ExcludedPicker" Margin="0,0,0,12"/>
-                    <Label Content="目标投资环境" Target="{Binding ElementName=InvestmentPicker}"/>
-                    <local:TermPicker x:Name="InvestmentPicker"/>
-                    <TextBlock Margin="0,6,0,12" FontSize="12" TextWrapping="Wrap" Foreground="#49596D"
-                               Text="展开下拉框搜索和勾选，留空的条件不参与筛选。"/>
-                    <StackPanel Orientation="Horizontal">
-                        <Label Content="最多尝试轮数" Target="{Binding ElementName=RoundLimitBox}"
-                               VerticalAlignment="Center" Padding="0" Margin="0,0,10,0"/>
-                        <TextBox x:Name="RoundLimitBox" Width="70" MaxLength="3"/>
+    <Window.Background>
+        <LinearGradientBrush StartPoint="0,1" EndPoint="1,0">
+            <GradientStop Color="#101A29" Offset="0"/>
+            <GradientStop Color="#14253B" Offset="0.55"/>
+            <GradientStop Color="#163842" Offset="1"/>
+        </LinearGradientBrush>
+    </Window.Background>
+    <DockPanel>
+        <Border x:Name="Navigation" DockPanel.Dock="Left" Background="{StaticResource Sidebar}"
+                BorderBrush="{StaticResource Edge}" BorderThickness="0,0,1,0" Padding="16,18">
+            <StackPanel>
+                <StackPanel x:Name="Brand" Margin="0,5,12,28">
+                    <TextBlock Text="◇  开局助手" FontSize="17" FontWeight="SemiBold" Foreground="{StaticResource Accent}"/>
+                    <TextBlock Text="货币战争" Style="{StaticResource Hint}" Margin="23,3,0,0"/>
+                </StackPanel>
+                <WrapPanel x:Name="NavigationItems" Orientation="Vertical">
+                    <RadioButton x:Name="RunTab" GroupName="Workbench" Content="开局刷取" IsChecked="True"
+                                 Style="{StaticResource NavigationItem}" Margin="0,0,4,4"/>
+                    <RadioButton x:Name="CatalogTab" GroupName="Workbench" Content="词条库"
+                                 Style="{StaticResource NavigationItem}" Margin="0,0,4,4"/>
+                    <RadioButton x:Name="DiagnosticsTab" GroupName="Workbench" Content="运行诊断"
+                                 Checked="DiagnosticsTab_Checked" Style="{StaticResource NavigationItem}" Margin="0,0,4,4"/>
+                </WrapPanel>
+            </StackPanel>
+        </Border>
+
+        <Border DockPanel.Dock="Bottom" Padding="16,12" Background="{StaticResource Sidebar}"
+                BorderThickness="0,1,0,0" BorderBrush="{StaticResource Edge}">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                    <Button x:Name="StartButton" Style="{StaticResource PrimaryAction}"
+                            Content="开始刷取" Click="Start_Click" Margin="0,0,8,0"/>
+                    <Button x:Name="StopButton" Content="停止（F8）" Click="Stop_Click" IsEnabled="False"/>
+                </StackPanel>
+                <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                    <TextBlock x:Name="RoundText" Text="待机" Foreground="{StaticResource Accent}" FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis"/>
+                    <TextBlock x:Name="StatusText" Text="等待启动" FontSize="12" Foreground="{StaticResource Muted}"
+                               TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"
+                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <Grid>
+            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                          Visibility="{Binding IsChecked, ElementName=RunTab, Converter={StaticResource VisibleWhenSelected}}">
+                <Grid Margin="20,18,20,20">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="1.12*"/>
+                        <ColumnDefinition x:Name="MonitorColumn" Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.ColumnSpan="2" Margin="0,0,0,16">
+                        <TextBlock Text="开局刷取" FontSize="27" FontWeight="SemiBold"/>
+                        <TextBlock Text="请先在游戏中打开货币战争。"
+                                   Style="{StaticResource Hint}" Margin="0,4,0,0"/>
                     </StackPanel>
-                    <CheckBox x:Name="ForegroundFramePoolBox" Margin="0,12,0,0"
-                              Content="前台兼容抓帧（FramePool · 测试版）"
-                              ToolTip="DXGI 无法抓帧时可试用。仍需让游戏保持在前台。">
-                        <CheckBox.Style>
-                            <Style TargetType="CheckBox">
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsChecked, ElementName=BackgroundModeBox}" Value="True">
-                                        <Setter Property="IsEnabled" Value="False"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </CheckBox.Style>
-                    </CheckBox>
-                    <CheckBox x:Name="BackgroundModeBox" Margin="0,8,0,0"
-                              Content="后台模式（测试版 · FramePool + 消息点击）"/>
-                    <TextBlock Margin="22,3,0,0" FontSize="12" TextWrapping="Wrap" Foreground="#49596D"
-                               Text="允许游戏失焦或被遮挡（不可最小化）。每次点击前等待鼠标静止，短暂接管并恢复光标。"/>
-                    <Expander Header="词条库" Margin="0,12,0,0">
-                        <StackPanel Margin="0,8,0,0">
-                            <WrapPanel>
-                                <CheckBox x:Name="AutoSyncBox" Content="启动时自动同步" VerticalAlignment="Center"
-                                          Margin="0,0,13,0" Click="AutoSync_Click"/>
+
+                    <Border Grid.Row="1" Style="{StaticResource Card}" VerticalAlignment="Top" x:Name="FiltersCard">
+                        <StackPanel x:Name="SettingsPanel">
+                            <TextBlock Text="筛选条件" Style="{StaticResource CardTitle}" Margin="0,0,0,16"/>
+                            <Label Content="目标敌人词条" Target="{Binding ElementName=RequiredPicker}"/>
+                            <local:TermPicker x:Name="RequiredPicker" AutomationProperties.Name="目标敌人词条"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,10,0,14">
+                                <RadioButton x:Name="AnyBox" Content="任意命中" GroupName="ModifierMatch" Margin="0,0,20,0" IsChecked="True"/>
+                                <RadioButton x:Name="AllBox" Content="全部命中" GroupName="ModifierMatch"/>
+                            </StackPanel>
+                            <Label Content="排除敌人词条" Target="{Binding ElementName=ExcludedPicker}"/>
+                            <local:TermPicker x:Name="ExcludedPicker" AutomationProperties.Name="排除敌人词条" Margin="0,0,0,14"/>
+                            <Label Content="目标投资环境" Target="{Binding ElementName=InvestmentPicker}"/>
+                            <local:TermPicker x:Name="InvestmentPicker" AutomationProperties.Name="目标投资环境"/>
+                            <TextBlock Text="留空的条件不参与筛选。" Style="{StaticResource Hint}" Margin="0,7,0,0"/>
+
+                            <Border Height="1" Background="{StaticResource Edge}" Margin="0,17"/>
+                            <TextBlock Text="运行设置" Style="{StaticResource CardTitle}" Margin="0,0,0,10"/>
+                            <DockPanel LastChildFill="False">
+                                <Label Content="最多尝试轮数" Target="{Binding ElementName=RoundLimitBox}"
+                                       DockPanel.Dock="Left" VerticalAlignment="Center" Padding="0" Margin="0,0,12,0"/>
+                                <TextBox x:Name="RoundLimitBox" Width="62" MaxLength="3" VerticalContentAlignment="Center"/>
+                            </DockPanel>
+                            <TextBlock x:Name="ModeText" Text="前台 · DXGI" Foreground="{StaticResource Accent}" Margin="0,12,0,8"/>
+                            <CheckBox x:Name="ForegroundFramePoolBox"
+                                      ToolTip="DXGI 无法抓帧时可试用。游戏须保持在前台。"
+                                      Checked="CaptureMode_Changed" Unchecked="CaptureMode_Changed">
+                                <TextBlock Text="前台兼容抓帧（FramePool · 测试版）" TextWrapping="Wrap"/>
+                                <CheckBox.Style>
+                                    <Style TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsChecked, ElementName=BackgroundModeBox}" Value="True">
+                                                <Setter Property="IsEnabled" Value="False"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </CheckBox.Style>
+                            </CheckBox>
+                            <CheckBox x:Name="BackgroundModeBox" Margin="0,8,0,0"
+                                      Checked="CaptureMode_Changed" Unchecked="CaptureMode_Changed">
+                                <TextBlock Text="后台模式（测试版）" TextWrapping="Wrap"/>
+                            </CheckBox>
+                            <TextBlock Text="后台允许失焦或遮挡，窗口须保持非最小化。点击前会等待鼠标静止。"
+                                       Style="{StaticResource Hint}" Margin="24,4,0,0"/>
+                        </StackPanel>
+                    </Border>
+
+                    <StackPanel x:Name="Monitor" Grid.Row="1" Grid.Column="1" Margin="14,0,0,0">
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <TextBlock Text="运行进度" Style="{StaticResource CardTitle}"/>
+                                <Border Margin="0,12,0,0" Padding="14" CornerRadius="9" Background="{StaticResource Tint}">
+                                    <StackPanel>
+                                        <TextBlock x:Name="StageText" Text="准备就绪" Foreground="{StaticResource Accent}"
+                                                   FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                        <TextBlock Text="{Binding Text, ElementName=StatusText}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+                        <Border Style="{StaticResource Card}" Margin="0,14,0,0">
+                            <StackPanel>
+                                <TextBlock Text="最近动作" Style="{StaticResource CardTitle}" Margin="0,0,0,12"/>
+                                <TextBox x:Name="LogBox" Height="206" IsReadOnly="True" TextWrapping="Wrap"
+                                         FontFamily="Cascadia Mono, Microsoft YaHei UI" FontSize="12"
+                                         VerticalScrollBarVisibility="Auto" AutomationProperties.Name="最近动作日志"/>
+                                <WrapPanel Margin="0,12,0,0">
+                                    <Button x:Name="InspectButton" Content="截图诊断" Click="Inspect_Click" Margin="0,0,8,4"/>
+                                    <Button Content="查看运行诊断" Click="ShowDiagnostics_Click" Margin="0,0,0,4"/>
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Grid>
+            </ScrollViewer>
+
+            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                          Visibility="{Binding IsChecked, ElementName=CatalogTab, Converter={StaticResource VisibleWhenSelected}}">
+                <StackPanel Margin="20,18,20,20" MaxWidth="640" HorizontalAlignment="Left">
+                    <TextBlock Text="词条库" FontSize="27" FontWeight="SemiBold" Margin="0,0,0,16"/>
+                    <Border Style="{StaticResource Card}" MinWidth="300">
+                        <StackPanel x:Name="CatalogPanel">
+                            <TextBlock x:Name="CatalogStatus" Style="{StaticResource Hint}" Margin="0,0,0,14"/>
+                            <WrapPanel Margin="0,0,0,16">
+                                <CheckBox x:Name="AutoSyncBox" Content="启动时自动同步" Click="AutoSync_Click"
+                                          VerticalAlignment="Center" Margin="0,0,14,0"/>
                                 <Button x:Name="SyncNowButton" Content="立即同步" Click="SyncNow_Click"/>
                             </WrapPanel>
-                            <TextBlock x:Name="CatalogStatus" TextWrapping="Wrap" FontSize="12" Margin="0,6"/>
                             <Label Content="补充局外词条" Target="{Binding ElementName=CustomModifiersBox}"/>
-                            <TextBox x:Name="CustomModifiersBox" AcceptsReturn="True" TextWrapping="Wrap"
-                                     MaxHeight="70" VerticalScrollBarVisibility="Auto"/>
-                            <Label Content="补充投资环境" Target="{Binding ElementName=CustomInvestmentsBox}" Margin="0,6,0,0"/>
-                            <TextBox x:Name="CustomInvestmentsBox" AcceptsReturn="True" TextWrapping="Wrap"
-                                     MaxHeight="70" VerticalScrollBarVisibility="Auto"/>
-                            <TextBlock Text="每行一个名称，也可以用逗号分隔。" FontSize="12" Margin="0,6"/>
+                            <TextBox x:Name="CustomModifiersBox" AcceptsReturn="True" TextWrapping="Wrap" Height="76"
+                                     VerticalScrollBarVisibility="Auto" Margin="0,0,0,12"/>
+                            <Label Content="补充投资环境" Target="{Binding ElementName=CustomInvestmentsBox}"/>
+                            <TextBox x:Name="CustomInvestmentsBox" AcceptsReturn="True" TextWrapping="Wrap" Height="76"
+                                     VerticalScrollBarVisibility="Auto"/>
+                            <TextBlock Text="每行一个名称，也可以用逗号分隔。" Style="{StaticResource Hint}" Margin="0,8,0,12"/>
                             <Button Content="保存手动补充" Click="SaveCustomTerms_Click" HorizontalAlignment="Left"/>
                         </StackPanel>
-                    </Expander>
+                    </Border>
                 </StackPanel>
-            </Border>
-            <WrapPanel Margin="0,14,0,10">
-                <Button x:Name="StartButton" Content="开始刷开局" Click="Start_Click" FontWeight="SemiBold"/>
-                <Button x:Name="StopButton" Content="停止（F8）" Click="Stop_Click" IsEnabled="False"/>
-                <Button x:Name="InspectButton" Content="截图诊断" Click="Inspect_Click"/>
-                <Button Content="打开诊断目录" Click="OpenDiagnostics_Click"/>
-            </WrapPanel>
-            <TextBlock x:Name="StatusText" Text="等待启动" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,8"/>
-            <TextBox x:Name="LogBox" Height="126" IsReadOnly="True" TextWrapping="Wrap"
-                     VerticalScrollBarVisibility="Auto" AutomationProperties.Name="运行日志"/>
-        </StackPanel>
-    </ScrollViewer>
+            </ScrollViewer>
+            <local:DiagnosticsPage x:Name="DiagnosticsView"
+                                   Visibility="{Binding IsChecked, ElementName=DiagnosticsTab, Converter={StaticResource VisibleWhenSelected}}"/>
+        </Grid>
+    </DockPanel>
 </Window>

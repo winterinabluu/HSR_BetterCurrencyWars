@@ -1,8 +1,8 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Interop;
 using CurrencyWars.Core;
 using Native = CurrencyWars.App.WindowsGameScreen.Native;
@@ -21,6 +21,9 @@ public partial class MainWindow : Window
     private bool _closeAfterStop;
     private bool _hotKeyRegistered;
     private HwndSource? _windowSource;
+    private string? _openingDiagnosticPath;
+    private HotKeyStop? _hotKeyStop;
+    private sealed record HotKeyStop(DateTimeOffset Time, long ForegroundWindow);
 
     public MainWindow()
     {
@@ -46,7 +49,7 @@ public partial class MainWindow : Window
     {
         if (message == 0x0312 && wParam.ToInt32() == StopHotKeyId)
         {
-            RequestStop();
+            RequestStop(fromHotKey: true);
             handled = true;
         }
 
@@ -55,9 +58,11 @@ public partial class MainWindow : Window
 
     private async void Start_Click(object sender, RoutedEventArgs e)
     {
+        RunTab.IsChecked = true;
         if (!int.TryParse(RoundLimitBox.Text, out int rounds))
         {
             SetStatus("最多尝试轮数请输入 1 到 999。");
+            RoundLimitBox.Focus();
             return;
         }
 
@@ -104,8 +109,17 @@ public partial class MainWindow : Window
 
         using var cancellation = new CancellationTokenSource();
         _run = cancellation;
+        _openingDiagnosticPath = null;
+        _hotKeyStop = null;
+        bool focusWasOnStart = StartButton.IsKeyboardFocused;
         SetRunning(true);
+        if (focusWasOnStart)
+        {
+            StopButton.Focus();
+        }
         LogBox.Clear();
+        RoundText.Text = settings is null ? "截图诊断" : $"第 0 / {settings.MaxRounds} 轮";
+        StageText.Text = settings is null ? "截图诊断" : "正在连接游戏";
         SetStatus(settings is null
             ? "正在激活游戏窗口。"
             : settings.BackgroundMode ? "正在准备 MaaFramework 后台流程（测试版）。"
@@ -126,11 +140,12 @@ public partial class MainWindow : Window
                         OpeningSettings.Parse(settings.TargetInvestments))
                 };
                 string outcome = await MaaOpeningProcess.RunAsync(settings, catalog, DataDirectory, DiagnosticDirectory,
-                    message =>
+                    update =>
                     {
+                        _openingDiagnosticPath = update.DiagnosticPath ?? _openingDiagnosticPath;
                         if (!cancellation.IsCancellationRequested)
                         {
-                            SetStatus(message);
+                            ApplyRunUpdate(update, settings.MaxRounds);
                         }
                     }, cancellation.Token);
                 SetStatus(outcome);
@@ -158,7 +173,7 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            SetStatus("已停止。");
+            SetStatus(_hotKeyStop is null ? "已停止。" : "已停止（全局 F8）。");
         }
         catch (Exception error)
         {
@@ -179,6 +194,7 @@ public partial class MainWindow : Window
         {
             game?.Dispose();
             ReleaseHotKey(handle);
+            SaveHotKeyStop();
             _run = null;
             if (_closeAfterStop)
             {
@@ -193,28 +209,44 @@ public partial class MainWindow : Window
 
     private void Stop_Click(object sender, RoutedEventArgs e) => RequestStop();
 
-    private void RequestStop()
+    private void RequestStop(bool fromHotKey = false)
     {
         if (_run is { IsCancellationRequested: false } run)
         {
+            if (fromHotKey)
+            {
+                _hotKeyStop = new(DateTimeOffset.Now, Native.GetForegroundWindow().ToInt64());
+            }
             StopButton.IsEnabled = false;
-            SetStatus("正在停止。");
+            SetStatus(fromHotKey ? "正在停止（全局 F8）。" : "正在停止。");
             run.Cancel();
         }
     }
 
-    private void OpenDiagnostics_Click(object sender, RoutedEventArgs e)
+    private void SaveHotKeyStop()
     {
+        if (_hotKeyStop is not { } stop || _openingDiagnosticPath is not { } folder)
+        {
+            return;
+        }
         try
         {
-            Directory.CreateDirectory(DiagnosticDirectory);
-            Process.Start(new ProcessStartInfo(DiagnosticDirectory) { UseShellExecute = true });
+            WriteLocalFile(Path.Combine(folder, "stop-request.json"), JsonSerializer.Serialize(new
+            {
+                source = "F8",
+                time = stop.Time,
+                foregroundWindow = stop.ForegroundWindow
+            }));
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            AppendLog($"打开诊断目录失败 · {error.Message}");
+            AppendLog($"保存 F8 停止记录失败 · {error.Message}");
         }
     }
+
+    private void ShowDiagnostics_Click(object sender, RoutedEventArgs e) => DiagnosticsTab.IsChecked = true;
+
+    private void DiagnosticsTab_Checked(object sender, RoutedEventArgs e) => DiagnosticsView.Refresh(DiagnosticDirectory);
 
     protected override void OnClosing(CancelEventArgs e)
     {
@@ -250,15 +282,52 @@ public partial class MainWindow : Window
         StartButton.IsEnabled = !running;
         InspectButton.IsEnabled = !running;
         SettingsPanel.IsEnabled = !running;
+        CatalogPanel.IsEnabled = !running;
         StopButton.IsEnabled = running;
     }
 
-    private void SetStatus(string message)
+    private void ApplyRunUpdate(OpeningUpdate update, int maxRounds)
+    {
+        if (update.Page is { } page)
+        {
+            StageText.Text = page;
+        }
+        if (update.Round is { } round)
+        {
+            RoundText.Text = $"第 {round} / {maxRounds} 轮 · {StageText.Text}";
+        }
+        SetStatus(update.Message, update.Round);
+    }
+
+    private void Workbench_SizeChanged(object sender, SizeChangedEventArgs e) => ApplyWorkbenchLayout(e.NewSize.Width);
+
+    private void ApplyWorkbenchLayout(double width)
+    {
+        bool narrow = width < 760;
+        DockPanel.SetDock(Navigation, narrow ? Dock.Top : Dock.Left);
+        Navigation.BorderThickness = narrow ? new Thickness(0, 0, 0, 1) : new Thickness(0, 0, 1, 0);
+        Navigation.Padding = narrow ? new Thickness(12, 8, 12, 4) : new Thickness(16, 18, 16, 18);
+        Brand.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
+        NavigationItems.Orientation = narrow ? Orientation.Horizontal : Orientation.Vertical;
+        MonitorColumn.Width = narrow ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+        Grid.SetRow(Monitor, narrow ? 2 : 1);
+        Grid.SetColumn(Monitor, narrow ? 0 : 1);
+        Monitor.Margin = narrow ? new Thickness(0, 14, 0, 0) : new Thickness(14, 0, 0, 0);
+    }
+
+    private void CaptureMode_Changed(object sender, RoutedEventArgs e)
+    {
+        ModeText.Text = BackgroundModeBox?.IsChecked == true
+            ? "后台 · FramePool + 消息点击"
+            : ForegroundFramePoolBox?.IsChecked == true ? "前台 · FramePool" : "前台 · DXGI";
+    }
+
+    private void SetStatus(string message, int? round = null)
     {
         if (!_closing)
         {
             StatusText.Text = message;
-            AppendLog(message);
+            AppendLog(round is { } number ? $"第 {number} 轮 · {message}" : message);
         }
     }
 
@@ -299,6 +368,7 @@ public partial class MainWindow : Window
 
         LoadCatalog(settings);
         AllBox.IsChecked = settings.RequireAllModifiers;
+        AnyBox.IsChecked = !settings.RequireAllModifiers;
         BackgroundModeBox.IsChecked = settings.BackgroundMode;
         ForegroundFramePoolBox.IsChecked = settings.UseForegroundFramePool;
         RoundLimitBox.Text = settings.MaxRounds.ToString();

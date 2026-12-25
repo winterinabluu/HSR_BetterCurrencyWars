@@ -19,7 +19,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 import probe
-from page_reader import PageReader, centered_panel_crop, centered_panel_y
+from page_reader import PageReader, centered_panel_crop, centered_panel_y, page_label_regions
 
 
 SIZE = probe.REFERENCE_SIZE
@@ -276,6 +276,8 @@ class Run:
         if live_ocr is not None:
             self.page_reader = PageReader(
                 lambda canvas: self.read_page_labels(canvas, live_ocr, catalog), term_key, self.event)
+        if not require_foreground:
+            probe.client_geometry(hwnd, pid, require_foreground=False)
         keyboard_method = input_method if require_foreground else probe.MaaWin32InputMethodEnum.Null
         self.controller = probe.Win32Controller(hwnd, capture_method, input_method, keyboard_method)
         if not self.controller.set_screenshot_use_raw_size(True) or not self.controller.post_connection().wait().succeeded:
@@ -291,6 +293,17 @@ class Run:
     def check_stop(self):
         if (self.stop is not None and self.stop.is_set()) or KEY_STATE(0x77):
             raise StopRequested("已停止。")
+
+    def save_page_frame(self, image, filename, pages, *, action=None, frame_point=None):
+        image.save(self.root / filename)
+        if not getattr(self, "stream_events", False):
+            return
+        regions = []
+        if self.page_reader is not None:
+            for page in pages:
+                label_page = "investment" if page == "confirm_ready" else page
+                regions.extend({"box": box, "label": aliases[0]} for box, aliases in page_label_regions(image, label_page))
+        self.event("frame_saved", file=filename, action=action, regions=regions, framePoint=frame_point)
 
     def live_frame(self):
         self.check_stop()
@@ -353,7 +366,7 @@ class Run:
                 return current, image, geometry
             previous = observation
             time.sleep(0.25)
-        image.save(self.root / "timeout.png")
+        self.save_page_frame(image, "timeout.png", pages)
         self.event("page_timeout", expected=list(pages), completedRounds=self.completed_rounds)
         raise PageTimeout(f"等待 {', '.join(pages)} 超时。")
 
@@ -401,9 +414,9 @@ class Run:
         if not verified:
             raise RuntimeError("点击前页面内容发生变化，已停在当前页面。")
         action = self.input_count + 1
-        image.save(self.root / f"{action:02d}-{page}-before.png")
         if centered_panel:
             point = point[0], centered_panel_y(image, point[1])
+        self.save_page_frame(image, f"{action:02d}-{page}-before.png", (page,), action=action, frame_point=point)
         x, y = probe.client_point(point, geometry["content"])
         geometry = {name: value for name, value in geometry.items() if name != "content"}
         origin = geometry["origin"]
@@ -456,7 +469,7 @@ class Run:
                            completedRounds=self.completed_rounds)
                 return self.advance(page, point, next_pages, seconds,
                                     verify=lambda frame: not self.matches(frame, "abandon"))
-        after.save(self.root / f"{action:02d}-{next_page}-after.png")
+        self.save_page_frame(after, f"{action:02d}-{next_page}-after.png", (next_page,), action=action)
         self.event("page_confirmed", action=action, previous=page, page=next_page,
                    confirmationSeconds=round(time.monotonic() - click_start, 3))
         return next_page
@@ -740,7 +753,7 @@ class Run:
     def return_home(self, page):
         exit_index = next(i for i, step in enumerate(EXIT_STEPS) if step[0] == page)
         for step in EXIT_STEPS[exit_index:]:
-            retry_board_exit = step[0] == "board" and self.require_foreground and self.page_reader is not None
+            retry_board_exit = step[0] == "board" and self.page_reader is not None
             self.advance(*step, retry_board_exit=retry_board_exit, allow_late_overlay=step[0] == "board",
                          centered_panel=step[0] != "board")
             if step[0] == "board_overlay":
@@ -952,6 +965,14 @@ def main():
         result["error"] = str(error)
     if run:
         result.update(inputCount=run.input_count, completedRounds=run.completed_rounds)
+    if args.wpf:
+        try:
+            pending_result = root / "result.tmp"
+            pending_result.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            pending_result.replace(root / "result.json")
+        except OSError:
+            # The parent still receives the outcome when a local result cannot be saved.
+            pass
     print(json.dumps(result, ensure_ascii=False))
     return int(result["status"] != "ok")
 

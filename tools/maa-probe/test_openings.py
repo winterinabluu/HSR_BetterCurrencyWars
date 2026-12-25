@@ -90,6 +90,15 @@ class OpeningFlowTests(unittest.TestCase):
         self.assertEqual(self.run.advance.call_count, 3)
         self.run.exit_investment.assert_not_called()
 
+    def test_all_required_modifiers_match_and_stop_on_modifier_page(self):
+        result = self.opening(required=MODIFIERS, require_all=True)
+
+        self.assertEqual((result["outcome"], result["page"]), ("matched", "modifiers"))
+        self.assertEqual(self.run.advance.call_count, 3)
+        self.run.event.assert_any_call("modifier_result", passed=True, hits=sorted(MODIFIERS),
+                                       excluded=[], modifiers=MODIFIERS)
+        self.run.exit_investment.assert_not_called()
+
     def test_all_required_and_exclusions_reject_before_investment_refresh(self):
         for required, excluded, require_all in [
             (("同步行动", "战争边疆"), (), True),
@@ -230,6 +239,27 @@ class OpeningFlowTests(unittest.TestCase):
                     run.event.assert_any_call("board_exit_retry", action=1, page="board", completedRounds=0)
                     run.matches.assert_called_once_with(frames[3][1], "abandon")
 
+    def test_live_background_return_home_enables_board_exit_retry(self):
+        self.run.require_foreground = False
+        self.run.page_reader = Mock()
+        self.run.completed_rounds = 0
+
+        self.run.return_home("board")
+
+        retries = [call.args[0] for call in self.run.advance.call_args_list if call.kwargs["retry_board_exit"]]
+        self.assertEqual(retries, ["board"])
+        self.assertEqual(self.run.completed_rounds, 1)
+
+    def test_minimized_background_window_is_rejected_before_controller_connects(self):
+        with (
+            patch("live_smoke.probe.client_geometry", side_effect=RuntimeError("最小化")) as geometry,
+            patch("live_smoke.probe.Win32Controller") as controller,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "最小化"):
+                Run(1, 2, {}, [], Path("."), require_foreground=False)
+        geometry.assert_called_once_with(1, 2, require_foreground=False)
+        controller.assert_not_called()
+
     def test_late_overlay_is_dismissed_once_before_board_exit(self):
         overlay_step, board_step = EXIT_STEPS[:2]
         geometry = {"origin": (0, 0), "size": (1600, 900)}
@@ -307,6 +337,8 @@ class OpeningFlowTests(unittest.TestCase):
             [header, button],
             [{**header, "y": 0.8}, {**button, "y": 0.2}],
             [button],
+            [header, {**button, "text": "开始货币找争"}],
+            [{**button, "text": "开始货币找争"}],
         ])
         reader = PageReader(read, term_key, Mock())
         with Image.new("RGB", (1600, 900)) as frame:
@@ -317,6 +349,10 @@ class OpeningFlowTests(unittest.TestCase):
                 self.assertFalse(reader.matches(next_frame, "home"))
             with frame.copy() as partial_frame:
                 self.assertFalse(reader.matches(partial_frame, "home"))
+            with frame.copy() as mistyped_button_frame:
+                self.assertTrue(reader.matches(mistyped_button_frame, "home"))
+            with frame.copy() as button_only_frame:
+                self.assertFalse(reader.matches(button_only_frame, "home"))
 
     def test_details_accepts_observed_next_page_typo_only_with_details_title(self):
         read = Mock()

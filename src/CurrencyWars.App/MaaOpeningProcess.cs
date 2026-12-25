@@ -6,10 +6,12 @@ using CurrencyWars.Core;
 
 namespace CurrencyWars.App;
 
+internal sealed record OpeningUpdate(string Message, int? Round = null, string? Page = null, string? DiagnosticPath = null);
+
 internal static class MaaOpeningProcess
 {
     internal static async Task<string> RunAsync(OpeningSettings settings, OpeningCatalog catalog,
-        string dataDirectory, string diagnosticsDirectory, Action<string> report, CancellationToken cancellationToken)
+        string dataDirectory, string diagnosticsDirectory, Action<OpeningUpdate> report, CancellationToken cancellationToken)
     {
         string appDirectory = AppContext.BaseDirectory;
         string? artifacts = FindDevelopmentArtifacts(appDirectory);
@@ -143,7 +145,7 @@ internal static class MaaOpeningProcess
         };
     }
 
-    private static async Task<JsonElement?> ReadOutputAsync(StreamReader output, Action<string> report)
+    private static async Task<JsonElement?> ReadOutputAsync(StreamReader output, Action<OpeningUpdate> report)
     {
         JsonElement? result = null;
         while (await output.ReadLineAsync() is { } line)
@@ -159,34 +161,43 @@ internal static class MaaOpeningProcess
                 switch (Text(row, "event"))
                 {
                     case "diagnostics":
-                        report($"诊断目录 · {Text(row, "directory")}");
+                        string? path = Text(row, "directory");
+                        report(new($"诊断目录 · {path}", DiagnosticPath: path));
                         break;
                     case "run_mode":
-                        report(Text(row, "mode") == "background"
+                        report(new(Text(row, "mode") == "background"
                             ? $"后台模式（测试版） · {Text(row, "screencap")} + {Text(row, "input")}"
-                            : $"前台模式 · {Text(row, "screencap")} + {Text(row, "input")}");
+                            : $"前台模式 · {Text(row, "screencap")} + {Text(row, "input")}"));
                         break;
                     case "mouse_idle_wait":
-                        report("检测到鼠标活动中，等待静止后继续点击。");
+                        report(new("检测到鼠标活动中，等待静止后继续点击。"));
                         break;
                     case "board_exit_retry":
-                        report($"第 {row.GetProperty("round").GetInt32()} 轮 · 仍在备战页，重试打开放弃确认框。");
+                        report(new($"第 {row.GetProperty("round").GetInt32()} 轮 · 仍在备战页，重试打开放弃确认框。"));
                         break;
+                    case "initial_confirmation":
                     case "page_confirmed":
-                        report($"第 {row.GetProperty("round").GetInt32()} 轮 · {PageLabel(Text(row, "page"))}");
+                        int round = row.GetProperty("round").GetInt32();
+                        string page = PageLabel(Text(row, "page"));
+                        report(new($"已确认 · {page}", round, page));
+                        break;
+                    case "input_result":
+                        string clickedPage = PageLabel(Text(row, "page"));
+                        string input = row.GetProperty("accepted").GetBoolean() ? "已提交点击" : "点击失败";
+                        report(new($"{input} · {clickedPage}", row.GetProperty("round").GetInt32(), clickedPage));
                         break;
                     case "modifier_result":
-                        report($"词条 · {Names(row, "modifiers")}");
+                        report(new($"词条 · {Names(row, "modifiers")}"));
                         break;
                     case "investment_result":
-                        report($"投资 · {Names(row, "cards")}");
+                        report(new($"投资 · {Names(row, "cards")}"));
                         if (Text(row, "outcome") == "matched")
                         {
-                            report($"命中投资 · {Names(row, "matched")}");
+                            report(new($"命中投资 · {Names(row, "matched")}"));
                         }
                         break;
                     case "investment_exit_card":
-                        report($"本轮未命中，准备选择普通投资「{Text(row, "name")}」后结算。");
+                        report(new($"本轮未命中，准备选择普通投资「{Text(row, "name")}」后结算。"));
                         break;
                     case null when row.TryGetProperty("status", out _):
                         result = row.Clone();
@@ -219,7 +230,7 @@ internal static class MaaOpeningProcess
     private static string Names(JsonElement row, string property) =>
         string.Join("、", row.GetProperty(property).EnumerateArray().Select(value => value.GetString()));
 
-    private static string PageLabel(string? page) => page switch
+    internal static string PageLabel(string? page) => page switch
     {
         "home" => "货币战争首页",
         "mode" => "模式选择页",
