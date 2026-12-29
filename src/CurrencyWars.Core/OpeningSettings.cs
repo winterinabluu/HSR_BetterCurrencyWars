@@ -4,6 +4,8 @@ namespace CurrencyWars.Core;
 
 public sealed record OpeningSettings
 {
+    public const int ModifierSlots = 4;
+
     public string RequiredModifiers { get; init; } = "";
     public string ExcludedModifiers { get; init; } = "";
     public string TargetInvestments { get; init; } = "";
@@ -14,6 +16,9 @@ public sealed record OpeningSettings
 
     [JsonIgnore]
     public bool ForegroundFramePoolEnabled => !BackgroundMode && UseForegroundFramePool;
+
+    [JsonIgnore]
+    public bool RequiresModifierCountConfirmation => RequireAllModifiers && Required.Length > ModifierSlots;
 
     internal string[] Required => Parse(RequiredModifiers);
     internal string[] Excluded => Parse(ExcludedModifiers);

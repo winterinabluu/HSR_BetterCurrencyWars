@@ -4,6 +4,20 @@ namespace CurrencyWars.Core;
 
 public sealed record OpeningCatalog(int Revision, string[] Modifiers, string[] Investments)
 {
+    // A broken cache must not hide a working bundled catalog, or vice versa.
+    public static OpeningCatalog? TryLoad(string path, Action<Exception> reportError)
+    {
+        try
+        {
+            return Parse(File.ReadAllText(path));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+        {
+            reportError(error);
+            return null;
+        }
+    }
+
     public static OpeningCatalog Parse(string json)
     {
         var catalog = JsonSerializer.Deserialize<OpeningCatalog>(json, new JsonSerializerOptions(JsonSerializerDefaults.Web));

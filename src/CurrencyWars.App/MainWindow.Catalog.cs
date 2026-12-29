@@ -21,28 +21,24 @@ public partial class MainWindow
 
     private CatalogPreferences _catalogPreferences = new();
     private OpeningCatalog _catalog = new(0, [], []);
+    private OpeningCatalog? _pendingCatalog;
     private string[] _builtInInvestments = [];
     private bool _syncing;
 
     private void LoadCatalog(OpeningSettings settings)
     {
-        try
+        var builtIn = OpeningCatalog.TryLoad(Path.Combine(AppContext.BaseDirectory, "Profiles", "terms.zh-CN.json"),
+            error => AppendLog($"读取内置词条库失败 · {error.Message}"));
+        if (builtIn is not null)
         {
-            _catalog = OpeningCatalog.Parse(File.ReadAllText(
-                Path.Combine(AppContext.BaseDirectory, "Profiles", "terms.zh-CN.json")));
-            _builtInInvestments = _catalog.Investments;
-            if (File.Exists(CatalogCachePath))
-            {
-                var cached = OpeningCatalog.Parse(File.ReadAllText(CatalogCachePath));
-                if (cached.Revision >= _catalog.Revision)
-                {
-                    _catalog = cached;
-                }
-            }
+            _catalog = builtIn;
+            _builtInInvestments = builtIn.Investments;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        if (File.Exists(CatalogCachePath)
+            && OpeningCatalog.TryLoad(CatalogCachePath, error => AppendLog($"读取缓存词条库失败 · {error.Message}")) is { } cached
+            && cached.Revision >= _catalog.Revision)
         {
-            AppendLog($"读取词条库失败 · {error.Message}");
+            _catalog = cached;
         }
 
         try
@@ -75,7 +71,9 @@ public partial class MainWindow
         RequiredPicker.SetTerms(modifiers, allowedRequired);
         ExcludedPicker.SetTerms(modifiers, allowedExcluded);
         InvestmentPicker.SetTerms(investments, settings is null ? null : OpeningSettings.Parse(settings.TargetInvestments));
-        CatalogStatus.Text = $"词条库第 {_catalog.Revision} 版 · {modifiers.Length} 个局外词条 · {investments.Length} 个投资环境";
+        CatalogStatus.Text = _catalog.Revision == 0
+            ? "内置词条库和缓存均不可用，请点击「立即同步」或重新安装。"
+            : $"词条库第 {_catalog.Revision} 版 · {modifiers.Length} 个局外词条 · {investments.Length} 个投资环境";
         if (allowedRequired.Length != required.Length || allowedExcluded.Length != excluded.Length)
         {
             CatalogStatus.Text += " · 已移除误选为敌人词条的投资环境";
@@ -170,12 +168,11 @@ public partial class MainWindow
             }
 
             WriteLocalFile(CatalogCachePath, json);
-            _catalog = latest;
-            ApplyCatalog();
-            CatalogStatus.Text = $"同步完成 · {CatalogStatus.Text}";
+            _pendingCatalog = latest;
+            ApplyPendingCatalog();
         }
         catch (Exception error) when (error is HttpRequestException or TaskCanceledException or IOException
-            or UnauthorizedAccessException or JsonException)
+            or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
             if (!_closing)
             {
@@ -190,5 +187,23 @@ public partial class MainWindow
                 SyncNowButton.IsEnabled = true;
             }
         }
+    }
+
+    private void ApplyPendingCatalog()
+    {
+        if (_pendingCatalog is not { } latest)
+        {
+            return;
+        }
+        // Startup synchronization can finish after the controls have been locked.
+        if (_run is not null || _updateOperation is not null)
+        {
+            CatalogStatus.Text = "词条库已同步，当前操作结束后更新筛选列表。";
+            return;
+        }
+        _pendingCatalog = null;
+        _catalog = latest;
+        ApplyCatalog();
+        CatalogStatus.Text = $"同步完成 · {CatalogStatus.Text}";
     }
 }

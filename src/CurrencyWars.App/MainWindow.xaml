@@ -139,7 +139,8 @@
                                          FontFamily="Cascadia Mono, Microsoft YaHei UI" FontSize="12"
                                          VerticalScrollBarVisibility="Auto" AutomationProperties.Name="最近动作日志"/>
                                 <WrapPanel Margin="0,12,0,0">
-                                    <Button x:Name="InspectButton" Content="截图诊断" Click="Inspect_Click" Margin="0,0,8,4"/>
+                                    <Button x:Name="InspectButton" Content="前台截图诊断（激活游戏）" Click="Inspect_Click" Margin="0,0,8,4"
+                                            ToolTip="即使启用后台模式，截图诊断也会尝试还原并激活游戏窗口。"/>
                                     <Button Content="查看运行诊断" Click="ShowDiagnostics_Click" Margin="0,0,0,4"/>
                                 </WrapPanel>
                             </StackPanel>

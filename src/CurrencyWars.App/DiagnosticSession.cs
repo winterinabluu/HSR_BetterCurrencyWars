@@ -11,6 +11,7 @@ internal sealed record DiagnosticOverlay(DiagnosticRegion[] Regions, int[] Point
 internal sealed class DiagnosticSession
 {
     internal string[] Frames { get; }
+    internal string? PreferredFrame { get; }
     internal List<DiagnosticEvent> Events { get; } = [];
     internal Dictionary<string, DiagnosticOverlay> Overlays { get; } = new(StringComparer.OrdinalIgnoreCase);
     internal string Summary { get; private set; } = "暂无运行结果";
@@ -25,6 +26,11 @@ internal sealed class DiagnosticSession
         {
             ReadEvent(row);
         }
+        // Event order reflects what happened, including a successful recovery
+        // after a timeout. Filename order does not, especially after action 99.
+        var available = Frames.ToHashSet(StringComparer.Ordinal);
+        PreferredFrame = Events.LastOrDefault(item => item.Frame is not null && available.Contains(item.Frame))?.Frame
+            ?? (available.Contains("timeout.png") ? "timeout.png" : Frames.FirstOrDefault());
 
         var result = ReadRows(Path.Combine(folder, "result.json")).FirstOrDefault();
         if (Text(result, "status") is "failed")
@@ -76,7 +82,7 @@ internal sealed class DiagnosticSession
                     .Where(value => value.ValueKind == JsonValueKind.String)
                     .Select(value => MaaOpeningProcess.PageLabel(value.GetString())));
                 Summary = label;
-                frame = "timeout.png";
+                frame = Text(row, "file") is { Length: > 0 } filename ? filename : "timeout.png";
                 break;
             case "board_exit_retry":
                 label = "仍在备战页，补点一次退出";
@@ -86,6 +92,9 @@ internal sealed class DiagnosticSession
                 break;
             case "opening_result":
                 label = Summary = Outcome(row);
+                break;
+            case "performance":
+                label = MaaOpeningProcess.PerformanceLabel(row);
                 break;
         }
         if (label is not null)
@@ -156,6 +165,6 @@ internal sealed class DiagnosticSession
             .Select(number => number.GetInt32()).ToArray();
 
     private static IEnumerable<JsonElement> Array(JsonElement row, string name) =>
-        row.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Array
+        row.ValueKind == JsonValueKind.Object && row.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Array
             ? value.EnumerateArray() : [];
 }

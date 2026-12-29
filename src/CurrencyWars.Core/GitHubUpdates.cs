@@ -100,10 +100,9 @@ public sealed class GitHubUpdates(HttpClient client)
                 }
                 archive.ExtractToDirectory(contents);
             }
-            if (RequiredFiles.Any(path => !File.Exists(Path.Combine(contents, path)))
-                || ReadVersion(contents) != update.Version)
+            if (UsableVersion(contents) != update.Version)
             {
-                throw new InvalidDataException("更新包缺少运行文件或程序版本不匹配。");
+                throw new InvalidDataException("更新包运行文件或随包说明不完整，或程序版本不匹配。");
             }
             cancellationToken.ThrowIfCancellationRequested();
             string installed = Path.Combine(versions, $"{update.Version}-{token}");
@@ -118,6 +117,13 @@ public sealed class GitHubUpdates(HttpClient client)
 
     public static string? NewerExecutable(string versions, Version installed)
     {
+        var selected = ReadSelection(versions);
+        return selected is { } current && current.Version > ProductVersion(installed)
+            ? Path.Combine(current.Folder, ExecutableName) : null;
+    }
+
+    private static (string Folder, Version Version)? ReadSelection(string versions)
+    {
         string pointer = Path.Combine(versions, CurrentFile);
         if (!File.Exists(pointer))
         {
@@ -130,28 +136,58 @@ public sealed class GitHubUpdates(HttpClient client)
             return null;
         }
         string folder = Path.Combine(versions, name);
-        string exe = Path.Combine(folder, ExecutableName);
-        return File.Exists(exe) && ReadVersion(folder) > ProductVersion(installed) ? exe : null;
+        return UsableVersion(folder) is { } version ? (folder, version) : null;
     }
 
-    public static void SelectVersion(string versions, string executable)
+    public static async Task SelectVersionAsync(string versions, string executable, Func<Task> startAndWaitForWindow,
+        CancellationToken cancellationToken, string? failedRedirect = null)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        versions = Path.TrimEndingDirectorySeparator(Path.GetFullPath(versions));
         var installed = Directory.GetParent(executable) ?? throw new InvalidDataException("找不到已安装的版本。");
-        using var selectionLock = new FileStream(Path.Combine(versions, "current.lock"),
-            FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
-        if (ReadVersion(installed.FullName) is not { } version || NewerExecutable(versions, version) is not null)
+        if (!string.Equals(installed.Parent?.FullName, versions, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(Path.GetFileName(executable), ExecutableName, StringComparison.OrdinalIgnoreCase)
+            || UsableVersion(installed.FullName) is not { } version)
         {
-            throw new InvalidDataException("本机已选用更新版本，请重新打开程序。");
+            throw new InvalidDataException("新版目录不完整，请重新下载更新。");
+        }
+
+        // Reserve the pointer before spawning a process. A competing updater must never launch a second window.
+        using var selectionLock = LockSelection(versions);
+        if (ReadSelection(versions) is { } current && (current.Version > version
+            || (current.Version == version && !string.Equals(Path.Combine(current.Folder, ExecutableName),
+                failedRedirect, StringComparison.OrdinalIgnoreCase))))
+        {
+            throw new InvalidOperationException("本机已选用此版本或更新版本，请重新打开程序。");
+        }
+        await startAndWaitForWindow();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (UsableVersion(installed.FullName) != version)
+        {
+            throw new InvalidDataException("新版运行文件已变化，继续使用原版本。");
         }
         string staging = Path.Combine(versions, $".current-{Guid.NewGuid():N}.tmp");
         try
         {
             File.WriteAllText(staging, installed.Name);
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(staging, Path.Combine(versions, CurrentFile), overwrite: true);
         }
         finally
         {
             File.Delete(staging);
+        }
+    }
+
+    private static FileStream LockSelection(string versions)
+    {
+        try
+        {
+            return new FileStream(Path.Combine(versions, "current.lock"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+        }
+        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33)
+        {
+            throw new InvalidOperationException("另一个窗口正在切换版本，请稍后重试。", error);
         }
     }
 
@@ -185,6 +221,37 @@ public sealed class GitHubUpdates(HttpClient client)
     private static Version ProductVersion(Version version) =>
         new(version.Major, version.Minor, Math.Max(0, version.Build));
 
-    private static Version? ReadVersion(string folder) =>
-        AssemblyName.GetAssemblyName(Path.Combine(folder, AssemblyFile)).Version is { } version ? ProductVersion(version) : null;
+    private static Version? UsableVersion(string folder)
+    {
+        bool NonEmpty(string name) => new FileInfo(Path.Combine(folder, name)) is { Exists: true, Length: > 0 };
+        try
+        {
+            if (!RequiredFiles.All(NonEmpty)
+                || AssemblyName.GetAssemblyName(Path.Combine(folder, AssemblyFile)).Version is not { } assemblyVersion)
+            {
+                return null;
+            }
+            Version version = ProductVersion(assemblyVersion);
+            if ((version >= new Version(0, 2, 2) && !NonEmpty("第三方组件.md"))
+                || (version >= new Version(0, 3, 0) && !NonEmpty("Maa/ocr_worker.py")))
+            {
+                return null;
+            }
+            foreach (string name in RequiredFiles.Where(name => name.EndsWith(".json", StringComparison.Ordinal)))
+            {
+                using var stream = File.OpenRead(Path.Combine(folder, name));
+                using var json = JsonDocument.Parse(stream);
+                if (json.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    return null;
+                }
+            }
+            return version;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or BadImageFormatException or JsonException)
+        {
+            // An incomplete selected folder must not prevent repairing it from an older entry point.
+            return null;
+        }
+    }
 }

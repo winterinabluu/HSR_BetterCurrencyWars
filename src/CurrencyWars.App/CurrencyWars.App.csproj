@@ -6,7 +6,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>0.2.1</Version>
+    <Version>0.3.0</Version>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <WindowsSdkPackageVersion>10.0.19041.57</WindowsSdkPackageVersion>
     <Nullable>enable</Nullable>
@@ -17,8 +17,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <None Include="..\..\docs\manuals\windows-preview-notices.md" Link="第三方组件.md" CopyToPublishDirectory="PreserveNewest" />
     <None Update="Profiles\*.json" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="..\..\tools\maa-probe\live_smoke.py;..\..\tools\maa-probe\page_reader.py;..\..\tools\maa-probe\probe.py;..\..\tools\maa-probe\requirements.txt"
+    <Content Include="..\..\tools\maa-probe\live_smoke.py;..\..\tools\maa-probe\ocr_worker.py;..\..\tools\maa-probe\page_reader.py;..\..\tools\maa-probe\probe.py;..\..\tools\maa-probe\requirements.txt"
              Link="Maa\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />

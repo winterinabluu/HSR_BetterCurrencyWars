@@ -83,7 +83,20 @@ internal static class MaaOpeningProcess
         try
         {
             await input.WriteAsync(Encoding.UTF8.GetBytes(request + "\n"), cancellationToken);
-            await process.WaitForExitAsync(cancellationToken);
+            // A failed reader can leave the worker blocked on a full pipe. Enter the
+            // normal stop/kill path as soon as either stream faults.
+            Task exited = process.WaitForExitAsync(cancellationToken);
+            var pending = new List<Task> { exited, output, errors };
+            while (pending.Count > 0)
+            {
+                Task completed = await Task.WhenAny(pending);
+                await completed;
+                if (completed == exited)
+                {
+                    break;
+                }
+                pending.Remove(completed);
+            }
         }
         catch (IOException) when (process.HasExited)
         {
@@ -134,7 +147,10 @@ internal static class MaaOpeningProcess
             throw new InvalidOperationException(Text(result, "error") ?? "MaaFramework 运行失败。");
         }
 
-        var opening = result.GetProperty("opening");
+        if (!result.TryGetProperty("opening", out var opening) || opening.ValueKind != JsonValueKind.Object)
+        {
+            throw new InvalidOperationException("MaaFramework 未返回有效的开局结果。");
+        }
         string page = PageLabel(Text(opening, "page"));
         return Text(opening, "outcome") switch
         {
@@ -158,10 +174,10 @@ internal static class MaaOpeningProcess
                 {
                     continue;
                 }
+                int? round = NonnegativeInt(row, "round");
                 switch (Text(row, "event"))
                 {
-                    case "diagnostics":
-                        string? path = Text(row, "directory");
+                    case "diagnostics" when Text(row, "directory") is { Length: > 0 } path:
                         report(new($"诊断目录 · {path}", DiagnosticPath: path));
                         break;
                     case "run_mode":
@@ -172,34 +188,37 @@ internal static class MaaOpeningProcess
                     case "mouse_idle_wait":
                         report(new("检测到鼠标活动中，等待静止后继续点击。"));
                         break;
-                    case "board_exit_retry":
-                        report(new($"第 {row.GetProperty("round").GetInt32()} 轮 · 仍在备战页，重试打开放弃确认框。"));
+                    case "board_exit_retry" when round.HasValue:
+                        report(new($"第 {round} 轮 · 仍在备战页，重试打开放弃确认框。"));
                         break;
-                    case "initial_confirmation":
-                    case "page_confirmed":
-                        int round = row.GetProperty("round").GetInt32();
-                        string page = PageLabel(Text(row, "page"));
+                    case "initial_confirmation" or "page_confirmed" when round.HasValue && Text(row, "page") is { } confirmed:
+                        string page = PageLabel(confirmed);
                         report(new($"已确认 · {page}", round, page));
                         break;
-                    case "input_result":
-                        string clickedPage = PageLabel(Text(row, "page"));
-                        string input = row.GetProperty("accepted").GetBoolean() ? "已提交点击" : "点击失败";
-                        report(new($"{input} · {clickedPage}", row.GetProperty("round").GetInt32(), clickedPage));
+                    case "input_result" when round.HasValue && Text(row, "page") is { } clicked
+                        && row.TryGetProperty("accepted", out var accepted)
+                        && accepted.ValueKind is JsonValueKind.True or JsonValueKind.False:
+                        string clickedPage = PageLabel(clicked);
+                        string input = accepted.GetBoolean() ? "已提交点击" : "点击失败";
+                        report(new($"{input} · {clickedPage}", round, clickedPage));
                         break;
-                    case "modifier_result":
-                        report(new($"词条 · {Names(row, "modifiers")}"));
+                    case "modifier_result" when Names(row, "modifiers") is { } modifiers:
+                        report(new($"词条 · {modifiers}"));
                         break;
-                    case "investment_result":
-                        report(new($"投资 · {Names(row, "cards")}"));
-                        if (Text(row, "outcome") == "matched")
+                    case "investment_result" when Names(row, "cards") is { } cards:
+                        report(new($"投资 · {cards}"));
+                        if (Text(row, "outcome") == "matched" && Names(row, "matched") is { } matched)
                         {
-                            report(new($"命中投资 · {Names(row, "matched")}"));
+                            report(new($"命中投资 · {matched}"));
                         }
                         break;
-                    case "investment_exit_card":
-                        report(new($"本轮未命中，准备选择普通投资「{Text(row, "name")}」后结算。"));
+                    case "investment_exit_card" when Text(row, "name") is { } name:
+                        report(new($"本轮未命中，准备选择普通投资「{name}」后结算。"));
                         break;
-                    case null when row.TryGetProperty("status", out _):
+                    case "performance" when PerformanceLabel(row) is { } performance:
+                        report(new(performance));
+                        break;
+                    case null when Text(row, "status") is "ok" or "stopped" or "failed":
                         result = row.Clone();
                         break;
                 }
@@ -227,8 +246,23 @@ internal static class MaaOpeningProcess
     private static string? Text(JsonElement row, string property) =>
         row.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-    private static string Names(JsonElement row, string property) =>
-        string.Join("、", row.GetProperty(property).EnumerateArray().Select(value => value.GetString()));
+    private static string? Names(JsonElement row, string property) =>
+        row.TryGetProperty(property, out var names) && names.ValueKind == JsonValueKind.Array
+            && names.EnumerateArray().All(value => value.ValueKind == JsonValueKind.String)
+            ? string.Join("、", names.EnumerateArray().Select(value => value.GetString())) : null;
+
+    private static int? NonnegativeInt(JsonElement row, string property) =>
+        row.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number
+            && value.TryGetInt32(out int number) && number >= 0 ? number : null;
+
+    private static double? Seconds(JsonElement row, string property) =>
+        row.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number
+            && value.TryGetDouble(out double number) && double.IsFinite(number) && number >= 0 ? number : null;
+
+    internal static string? PerformanceLabel(JsonElement row) =>
+        NonnegativeInt(row, "ocrCalls") is { } calls && Seconds(row, "ocrSeconds") is { } ocr
+            && Seconds(row, "elapsedSeconds") is { } elapsed && NonnegativeInt(row, "savedFrames") is { } frames
+            ? $"总耗时 {elapsed:F2} 秒 · OCR {calls} 次，耗时 {ocr:F2} 秒 · 保存 {frames} 帧" : null;
 
     internal static string PageLabel(string? page) => page switch
     {

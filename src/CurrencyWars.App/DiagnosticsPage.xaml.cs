@@ -14,20 +14,22 @@ public partial class DiagnosticsPage : UserControl
 {
     private string? _root;
     private DiagnosticSession? _session;
+    private int _sessionRequest;
 
     public DiagnosticsPage() => InitializeComponent();
 
-    internal void Refresh(string root)
+    internal void Refresh(string root, string? preferredPath = null)
     {
         _root = root;
-        string? previous = (Sessions.SelectedItem as DiagnosticFolder)?.Path;
+        string? selectedPath = preferredPath ?? (Sessions.SelectedItem as DiagnosticFolder)?.Path;
         try
         {
             var folders = new List<DiagnosticFolder>();
             if (Directory.Exists(root))
             {
                 folders.AddRange(new DirectoryInfo(root).EnumerateDirectories()
-                    .Where(folder => File.Exists(Path.Combine(folder.FullName, "events.jsonl"))
+                    .Where(folder => string.Equals(folder.FullName, preferredPath, StringComparison.OrdinalIgnoreCase)
+                        || File.Exists(Path.Combine(folder.FullName, "events.jsonl"))
                         || File.Exists(Path.Combine(folder.FullName, "result.json")))
                     .OrderByDescending(folder => folder.CreationTime)
                     .Select(folder => new DiagnosticFolder(folder.FullName,
@@ -37,8 +39,12 @@ public partial class DiagnosticsPage : UserControl
                     folders.Add(new(root, "单次截图诊断"));
                 }
             }
+            // The same folder can gain new events while a run is in progress.
+            // Reset selection so refresh also reloads an equal folder record.
+            Sessions.SelectedItem = null;
             Sessions.ItemsSource = folders;
-            Sessions.SelectedItem = folders.FirstOrDefault(folder => folder.Path == previous) ?? folders.FirstOrDefault();
+            Sessions.SelectedItem = folders.FirstOrDefault(folder =>
+                string.Equals(folder.Path, selectedPath, StringComparison.OrdinalIgnoreCase)) ?? folders.FirstOrDefault();
             if (folders.Count == 0)
             {
                 SummaryText.Text = "暂无诊断会话。可先执行一次截图诊断或开局刷取。";
@@ -76,8 +82,9 @@ public partial class DiagnosticsPage : UserControl
         }
     }
 
-    private void Session_Changed(object sender, SelectionChangedEventArgs e)
+    private async void Session_Changed(object sender, SelectionChangedEventArgs e)
     {
+        int request = ++_sessionRequest;
         _session = null;
         Actions.ItemsSource = null;
         Frames.ItemsSource = null;
@@ -87,23 +94,40 @@ public partial class DiagnosticsPage : UserControl
         }
         try
         {
-            _session = new DiagnosticSession(folder.Path);
+            SummaryText.Text = "正在读取诊断记录。";
+            var session = await Task.Run(() => new DiagnosticSession(folder.Path));
+            if (request != _sessionRequest)
+            {
+                return;
+            }
+            _session = session;
             SummaryText.Text = _session.Summary;
             Frames.ItemsSource = _session.Frames;
-            Frames.SelectedItem = _session.Frames.Contains("timeout.png") ? "timeout.png" : _session.Frames.FirstOrDefault();
+            Frames.SelectedItem = _session.PreferredFrame;
             Actions.ItemsSource = _session.Events;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            SummaryText.Text = $"无法读取会话 · {error.Message}";
+            if (request == _sessionRequest)
+            {
+                SummaryText.Text = $"无法读取会话 · {error.Message}";
+            }
         }
     }
 
     private void Action_Changed(object sender, SelectionChangedEventArgs e)
     {
-        if (Actions.SelectedItem is DiagnosticEvent { Frame: { } frame } && Frames.Items.Contains(frame))
+        if (Actions.SelectedItem is DiagnosticEvent { Frame: { } frame })
         {
-            Frames.SelectedItem = frame;
+            if (Frames.Items.Contains(frame))
+            {
+                Frames.SelectedItem = frame;
+            }
+            else
+            {
+                Frames.SelectedItem = null;
+                FrameInfo.Text = "此动作未保存截图，或截图已移除。";
+            }
         }
     }
 

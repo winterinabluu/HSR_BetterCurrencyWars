@@ -79,6 +79,8 @@ def main():
     except ValueError as error:
         parser.error(f"--point 必须是 x,y 整数: {error}")
 
+    if not (0 <= ref_x < probe.REFERENCE_SIZE[0] and 0 <= ref_y < probe.REFERENCE_SIZE[1]):
+        parser.error("--point 超出 1600×900 基准画面。")
     input_method = getattr(MaaWin32InputMethodEnum, args.method)
     directory = Path(os.environ["LOCALAPPDATA"]) / "BetterCurrencyWars" / "maa-probe" / uuid4().hex
     directory.mkdir(parents=True)
@@ -135,6 +137,10 @@ def main():
             baseline_frame = grab_frame(controller, hwnd, window["pid"], geometry)
             report["baselineAnimationDiffMean"] = frame_diff_mean(before_frame, baseline_frame)
 
+        if not (0 <= click_x < width and 0 <= click_y < height):
+            raise RuntimeError("换算后的点击位置超出客户区。")
+        if probe.client_geometry(hwnd, window["pid"], require_foreground=False) != geometry:
+            raise RuntimeError("点击前窗口发生变化。")
         started = time.perf_counter()
         report["inputCount"] = 1
         accepted = controller.post_click(click_x, click_y).wait().succeeded
@@ -176,8 +182,10 @@ def main():
             "frameDiffMeanButton": frame_diff_mean(before_frame, after_frame, button_box),
             "beforeImage": str(directory / "before.png"),
             "afterImage": str(directory / "after.png"),
-            "status": "ok",
+            "status": "ok" if accepted else "failed",
         })
+        if not accepted:
+            report["error"] = "MaaFramework 未接受本次点击。"
     except (OSError, RuntimeError, ValueError) as error:
         report.update(status="failed", error=str(error))
 

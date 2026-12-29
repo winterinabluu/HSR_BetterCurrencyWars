@@ -55,8 +55,23 @@ public partial class MainWindow : Window
         return IntPtr.Zero;
     }
 
+    private OpeningSettings ReadSettings(int rounds) => new()
+    {
+        RequiredModifiers = string.Join("\n", RequiredPicker.SelectedTerms),
+        ExcludedModifiers = string.Join("\n", ExcludedPicker.SelectedTerms),
+        TargetInvestments = string.Join("\n", InvestmentPicker.SelectedTerms),
+        RequireAllModifiers = AllBox.IsChecked == true,
+        BackgroundMode = BackgroundModeBox.IsChecked == true,
+        UseForegroundFramePool = ForegroundFramePoolBox.IsChecked == true,
+        MaxRounds = rounds
+    };
+
     private async void Start_Click(object sender, RoutedEventArgs e)
     {
+        if (_run is not null || _updateOperation is not null)
+        {
+            return;
+        }
         RunTab.IsChecked = true;
         if (!int.TryParse(RoundLimitBox.Text, out int rounds))
         {
@@ -65,19 +80,19 @@ public partial class MainWindow : Window
             return;
         }
 
-        var settings = new OpeningSettings
-        {
-            RequiredModifiers = string.Join("\n", RequiredPicker.SelectedTerms),
-            ExcludedModifiers = string.Join("\n", ExcludedPicker.SelectedTerms),
-            TargetInvestments = string.Join("\n", InvestmentPicker.SelectedTerms),
-            RequireAllModifiers = AllBox.IsChecked == true,
-            BackgroundMode = BackgroundModeBox.IsChecked == true,
-            UseForegroundFramePool = ForegroundFramePoolBox.IsChecked == true,
-            MaxRounds = rounds
-        };
+        var settings = ReadSettings(rounds);
         try
         {
             settings.Validate();
+            if (settings.RequiresModifierCountConfirmation
+                && MessageBox.Show(this,
+                    $"每轮只有 {OpeningSettings.ModifierSlots} 个敌人词条，所选目标无法全部命中。继续将重复结算，最多尝试 {rounds} 轮。仍要开始吗？",
+                    "目标超过词条数量", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+                    != MessageBoxResult.Yes)
+            {
+                SetStatus("已取消开始。请减少目标敌人词条，或改用「任意命中」。");
+                return;
+            }
             SaveSettings(settings);
         }
         catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException)
@@ -168,6 +183,7 @@ public partial class MainWindow : Window
                 await Task.Delay(350, cancellation.Token);
             }
             game.SaveDiagnostics(DiagnosticDirectory);
+            _openingDiagnosticPath = DiagnosticDirectory;
             SetStatus("诊断截图和 OCR 文字已保存。");
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -202,6 +218,10 @@ public partial class MainWindow : Window
             else if (!_closing)
             {
                 SetRunning(false);
+                if (DiagnosticsTab.IsChecked == true)
+                {
+                    DiagnosticsView.Refresh(DiagnosticDirectory, _openingDiagnosticPath);
+                }
             }
         }
     }
@@ -245,7 +265,8 @@ public partial class MainWindow : Window
 
     private void ShowDiagnostics_Click(object sender, RoutedEventArgs e) => DiagnosticsTab.IsChecked = true;
 
-    private void DiagnosticsTab_Checked(object sender, RoutedEventArgs e) => DiagnosticsView.Refresh(DiagnosticDirectory);
+    private void DiagnosticsTab_Checked(object sender, RoutedEventArgs e) =>
+        DiagnosticsView.Refresh(DiagnosticDirectory, _openingDiagnosticPath);
 
     protected override void OnClosing(CancelEventArgs e)
     {
@@ -285,12 +306,17 @@ public partial class MainWindow : Window
 
     private void SetRunning(bool running)
     {
-        StartButton.IsEnabled = !running && _updateOperation is null;
-        InspectButton.IsEnabled = !running && _updateOperation is null;
-        UpdateButton.IsEnabled = !running && _updateOperation is null;
-        SettingsPanel.IsEnabled = !running;
-        CatalogPanel.IsEnabled = !running;
+        bool idle = !running && _updateOperation is null;
+        StartButton.IsEnabled = idle;
+        InspectButton.IsEnabled = idle;
+        UpdateButton.IsEnabled = idle;
+        SettingsPanel.IsEnabled = idle;
+        CatalogPanel.IsEnabled = idle;
         StopButton.IsEnabled = running;
+        if (idle)
+        {
+            ApplyPendingCatalog();
+        }
     }
 
     private void ApplyRunUpdate(OpeningUpdate update, int maxRounds)

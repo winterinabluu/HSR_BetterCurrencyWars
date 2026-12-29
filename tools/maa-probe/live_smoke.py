@@ -1,6 +1,7 @@
 """Foreground MaaFramework controller smoke test against local reference frames."""
 
 import argparse
+from contextlib import nullcontext
 import ctypes as ct
 from ctypes import wintypes as win
 from datetime import datetime
@@ -19,6 +20,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 import probe
+from ocr_worker import OcrWorker
 from page_reader import PageReader, centered_panel_crop, centered_panel_y, page_label_regions
 
 
@@ -72,18 +74,24 @@ def cursor_position():
 
 def wait_mouse_idle(idle_seconds, timeout_seconds, *, check_stop, cursor_fn=cursor_position,
                     key_fn=KEY_STATE, clock=time.monotonic, sleep=time.sleep, on_wait=None):
+    def position():
+        pos = cursor_fn()
+        if pos is None:
+            raise RuntimeError("无法读取光标位置，已取消本次点击。")
+        return pos
+
     if idle_seconds <= 0:
         if key_fn(1) < 0 or key_fn(2) < 0:
             raise RuntimeError("鼠标按键正在按下，已取消本次点击。")
-        return cursor_fn()
+        return position()
     deadline = clock() + max(idle_seconds, timeout_seconds)
-    last_pos = cursor_fn()
+    last_pos = position()
     idle_since = clock()
     reported = False
     while True:
         check_stop()
         now = clock()
-        pos = cursor_fn()
+        pos = position()
         pressed = key_fn(1) < 0 or key_fn(2) < 0
         if pressed or pos != last_pos:
             last_pos = pos
@@ -251,7 +259,27 @@ def complete_investments(cards):
     return len(cards) == len(TITLES) and len(set(cards)) == len(TITLES)
 
 
+def selected_card(image):
+    # A selected card has long white strokes on all four sides. Ignore short
+    # highlights from the artwork, badge and cursor, and reject ambiguous frames.
+    matches = []
+    for index, (x, _) in enumerate(CARD_POINTS):
+        def stroke(box, axis):
+            area = np.asarray(centered_panel_crop(image, box).convert("L"))
+            return area.mean(axis=axis).max() >= 220
+
+        if (stroke((x - 135, 146, x + 135, 182), 1)
+                and stroke((x - 135, 704, x + 135, 740), 1)
+                and stroke((x - 210, 255, x - 180, 623), 0)
+                and stroke((x + 180, 255, x + 210, 623), 0)):
+            matches.append(index)
+    return matches[0] if len(matches) == 1 else None
+
+
 class Run:
+    worker = None
+    saved_frames = 0
+
     def __init__(self, hwnd, pid, samples, ordinary_titles, root, capture_method=probe.CAPTURE_METHOD,
                  *, stop=None, stream_events=False, live_ocr=None, catalog=None,
                  input_method=probe.INPUT_METHOD, require_foreground=True,
@@ -276,8 +304,7 @@ class Run:
         if live_ocr is not None:
             self.page_reader = PageReader(
                 lambda canvas: self.read_page_labels(canvas, live_ocr, catalog), term_key, self.event)
-        if not require_foreground:
-            probe.client_geometry(hwnd, pid, require_foreground=False)
+        self.window_geometry = probe.client_geometry(hwnd, pid, require_foreground=require_foreground)
         keyboard_method = input_method if require_foreground else probe.MaaWin32InputMethodEnum.Null
         self.controller = probe.Win32Controller(hwnd, capture_method, input_method, keyboard_method)
         if not self.controller.set_screenshot_use_raw_size(True) or not self.controller.post_connection().wait().succeeded:
@@ -296,6 +323,7 @@ class Run:
 
     def save_page_frame(self, image, filename, pages, *, action=None, frame_point=None):
         image.save(self.root / filename)
+        self.saved_frames += 1
         if not getattr(self, "stream_events", False):
             return
         regions = []
@@ -308,6 +336,8 @@ class Run:
     def live_frame(self):
         self.check_stop()
         geometry = probe.client_geometry(self.hwnd, self.pid, require_foreground=self.require_foreground)
+        if geometry != self.window_geometry:
+            raise RuntimeError("游戏窗口位置、尺寸、显示器或 DPI 已变化，已停止。")
         job = self.controller.post_screencap().wait()
         if not job.succeeded or geometry != probe.client_geometry(
             self.hwnd, self.pid, require_foreground=self.require_foreground
@@ -344,6 +374,8 @@ class Run:
 
     def read_page_labels(self, canvas, ocr, catalog):
         self.check_stop()
+        if self.worker is not None:
+            return self.worker.read(canvas, "page")["lines"]
         scratch = self.root / "page-ocr.png"
         canvas.save(scratch)
         try:
@@ -356,24 +388,47 @@ class Run:
     def observe(self, pages, seconds):
         end = time.monotonic() + seconds
         previous = None
-        while time.monotonic() < end:
+        while True:
+            captured = time.monotonic()
             image, geometry = self.live_frame()
             matches = [page for page in pages if self.matches(image, page)]
+            if time.monotonic() >= end:
+                break
             current = matches[0] if len(matches) == 1 else None
             observation = (current, geometry)
             if current is not None and observation == previous:
+                self.frame_deadline = min(end, captured + 2.5)
                 self.event("recognized", page=current)
                 return current, image, geometry
             previous = observation
             time.sleep(0.25)
-        self.save_page_frame(image, "timeout.png", pages)
-        self.event("page_timeout", expected=list(pages), completedRounds=self.completed_rounds)
+            if time.monotonic() >= end:
+                break
+        filename = f"round-{self.round}-action-{self.input_count}-timeout-{uuid4().hex[:8]}.png"
+        self.save_page_frame(image, filename, pages)
+        self.event("page_timeout", file=filename, expected=list(pages), completedRounds=self.completed_rounds)
         raise PageTimeout(f"等待 {', '.join(pages)} 超时。")
 
-    def settle(self, seconds):
-        deadline = time.monotonic() + seconds
+    def settle(self, seconds, ready_page=None):
+        started = time.monotonic()
+        deadline = started + seconds
+        previous = None
+        stable = 0
         while time.monotonic() < deadline:
-            self.live_frame()
+            image, _ = self.live_frame()
+            # The encounter title can appear while input is still locked. Require
+            # a minimum delay and three stable views before shortening the wait.
+            if self.worker is not None and ready_page and time.monotonic() - started >= seconds / 2:
+                area = (230, 789, 1220, 852) if ready_page == "modifiers" else ANCHORS["board"][-1]
+                if self.matches(image, ready_page):
+                    stable = stable + 1 if previous is not None and difference(image, area, previous) < 2 else 1
+                    previous = image
+                    if stable >= 3:
+                        self.event("settled", page=ready_page, limit=seconds,
+                                   seconds=round(time.monotonic() - started, 3))
+                        return
+                else:
+                    previous = None
             time.sleep(0.25)
 
     def wait_for_mouse_idle(self):
@@ -387,17 +442,18 @@ class Run:
     def advance(self, page, point, next_pages, seconds, verify=None, *, verify_retries=0,
                 retry_board_exit=False, allow_late_overlay=False, centered_panel=False):
         background = not getattr(self, "require_foreground", True)
-        if background:
-            self.wait_for_mouse_idle()
         timings = getattr(self, "transition_times", None)
-        for _ in range(verify_retries + 1):
+        mouse_retries = 0
+        while True:
+            if background:
+                idle_position = self.wait_for_mouse_idle()
             observation_start = time.monotonic()
             source_pages = (page, "board_overlay") if allow_late_overlay else (page,)
             current, image, geometry = self.observe(source_pages, 5)
             if current == "board_overlay" and allow_late_overlay:
                 self.event("late_board_overlay", previous=page, completedRounds=self.completed_rounds)
                 self.advance(*EXIT_STEPS[0], centered_panel=True)
-                self.settle(2)
+                self.settle(2, "board")
                 return self.advance(page, point, next_pages, seconds, verify,
                                     verify_retries=verify_retries, retry_board_exit=retry_board_exit)
             if timings is not None and self.initial_confirmation is None:
@@ -405,35 +461,43 @@ class Run:
                 self.event("initial_confirmation", page=page, seconds=round(self.initial_confirmation, 3))
             verified = True if verify is None else verify(image)
             # None means OCR was inconclusive. A confirmed change stops immediately.
-            if verified is not None:
+            if verified is None:
+                if verify_retries == 0:
+                    if page == "modifiers":
+                        raise RuntimeError("点击前无法复核全部敌人词条，已停在词条页。")
+                    raise RuntimeError("点击前无法复核全部投资卡，已停在投资页。")
+                verify_retries -= 1
+                continue
+            if not verified:
+                raise RuntimeError("点击前页面内容发生变化，已停在当前页面。")
+            action = self.input_count + 1
+            target = (point[0], centered_panel_y(image, point[1])) if centered_panel else point
+            self.save_page_frame(image, f"{action:02d}-{page}-before.png", (page,), action=action, frame_point=target)
+            x, y = probe.client_point(target, geometry["content"])
+            geometry = {name: value for name, value in geometry.items() if name != "content"}
+            origin = geometry["origin"]
+            if not background:
                 break
-        if verified is None:
-            if page == "modifiers":
-                raise RuntimeError("点击前无法复核全部敌人词条，已停在词条页。")
-            raise RuntimeError("点击前无法复核全部投资卡，已停在投资页。")
-        if not verified:
-            raise RuntimeError("点击前页面内容发生变化，已停在当前页面。")
-        action = self.input_count + 1
-        if centered_panel:
-            point = point[0], centered_panel_y(image, point[1])
-        self.save_page_frame(image, f"{action:02d}-{page}-before.png", (page,), action=action, frame_point=point)
-        x, y = probe.client_point(point, geometry["content"])
-        geometry = {name: value for name, value in geometry.items() if name != "content"}
-        origin = geometry["origin"]
-        cursor_before = None
-        if background:
-            if KEY_STATE(1) < 0 or KEY_STATE(2) < 0:
-                self.wait_for_mouse_idle()
             if geometry != probe.client_geometry(self.hwnd, self.pid, require_foreground=False):
                 raise RuntimeError("点击前游戏窗口位置或尺寸发生变化。")
             cursor_before = cursor_position()
-        else:
+            if cursor_before is None:
+                raise RuntimeError("无法读取光标位置，已停止。")
+            if cursor_before == idle_position and KEY_STATE(1) >= 0 and KEY_STATE(2) >= 0:
+                break
+            mouse_retries += 1
+            self.event("mouse_recheck", page=page, attempt=mouse_retries)
+            if mouse_retries >= 3:
+                raise RuntimeError("复核期间鼠标持续活动，已停在当前页面。")
+        if not background:
             hit = probe.window_from_point(win.POINT(origin[0] + x, origin[1] + y))
             if (KEY_STATE(1) < 0 or KEY_STATE(2) < 0
                     or not hit or probe.root_window(hit, 2) != self.hwnd
                     or geometry != probe.client_geometry(self.hwnd, self.pid)):
                 raise RuntimeError("鼠标正在操作，或点击前窗口、点位发生变化。")
         self.check_stop()
+        if time.monotonic() >= getattr(self, "frame_deadline", float("inf")):
+            raise RuntimeError("点击前画面已过期，已取消本次点击。")
         self.input_count = action
         click_start = time.monotonic()
         accepted = self.controller.post_click(x, y).wait().succeeded
@@ -493,8 +557,15 @@ class Run:
             previous = matched
         raise RuntimeError("五次 OCR 内未获得连续两帧一致的目标命中，已停在词条页。")
 
+    def read_crop(self, ocr, catalog, image, path, mode):
+        if self.worker is not None:
+            return self.worker.read(image, mode)
+        image.save(path)
+        return read_ocr(ocr, catalog, path, mode)
+
     def modifier_ocr(self, ocr, catalog, image, frame, names):
-        image.save(self.root / f"modifiers-{frame}.png")
+        if self.worker is None:
+            image.save(self.root / f"modifiers-{frame}.png")
         slots = modifier_slot_crops(image)
         if slots is None:
             self.event("modifier_ocr", frame=frame, raw=[], matched=[])
@@ -503,17 +574,15 @@ class Run:
         for variant in ("contrast", "binary", "grayscale"):
             canvas = modifier_ocr_canvas(slots, variant)
             path = self.root / f"modifier-slots-{frame}-{variant}.png"
-            canvas.save(path)
             self.check_stop()
-            raw = modifier_slot_text(read_ocr(ocr, catalog, path, "page")["lines"])
+            raw = modifier_slot_text(self.read_crop(ocr, catalog, canvas, path, "page")["lines"])
             self.check_stop()
             for index, (crop, faint) in enumerate(slots):
                 if not faint or term_key(raw[index]) in names:
                     continue
                 if index not in faint_text:
                     slot_path = self.root / f"modifier-slot-{frame}-{index + 1}.png"
-                    enlarged_faint_modifier(crop).save(slot_path)
-                    lines = read_ocr(ocr, catalog, slot_path, "page")["lines"]
+                    lines = self.read_crop(ocr, catalog, enlarged_faint_modifier(crop), slot_path, "page")["lines"]
                     self.check_stop()
                     faint_text[index] = lines[0]["text"] if len(lines) == 1 else ""
                 if term_key(faint_text[index]) in names:
@@ -536,8 +605,8 @@ class Run:
 
     def recognize_investments(self, ocr, catalog, image, label):
         strip = self.root / f"{label}-titles.png"
-        centered_panel_crop(image, (180, 309, 1420, 341)).resize((2480, 64), Image.Resampling.LANCZOS).save(strip)
-        result = self.investment_ocr(ocr, catalog, strip)
+        titles = centered_panel_crop(image, (180, 309, 1420, 341)).resize((2480, 64), Image.Resampling.LANCZOS)
+        result = self.read_crop(ocr, catalog, titles, strip, "investments")
         if len(result["raw"]) != len(TITLES):
             return {**result, "matched": []}
         if complete_investments(result["matched"]):
@@ -550,8 +619,8 @@ class Run:
             if name is None:
                 crop = ImageOps.autocontrast(centered_panel_crop(image, (x - 60, 313, x + 62, 340)).convert("L"))
                 detail = self.root / f"{label}-title-{index}.png"
-                crop.resize((crop.width * 3, crop.height * 3), Image.Resampling.LANCZOS).save(detail)
-                retried = self.investment_ocr(ocr, catalog, detail)
+                enlarged = crop.resize((crop.width * 3, crop.height * 3), Image.Resampling.LANCZOS)
+                retried = self.read_crop(ocr, catalog, enlarged, detail, "investments")
                 if len(retried["raw"]) == 1 and len(retried["matched"]) == 1:
                     name = retried["matched"][0]
                     result["raw"][index] = retried["raw"][0]
@@ -560,14 +629,12 @@ class Run:
         result["matched"] = cards
         return result
 
-    def investment_ocr(self, ocr, catalog, strip):
-        return read_ocr(ocr, catalog, strip, "investments")
-
     def read_investments(self, ocr, catalog, stage, *, allow_unstable=False):
         previous = []
         for attempt in range(1, 6):
             _, image, _ = self.observe(("investment",), 6)
-            image.save(self.root / f"{stage}-{attempt}.png")
+            if self.worker is None:
+                image.save(self.root / f"{stage}-{attempt}.png")
             result = self.recognize_investments(ocr, catalog, image, f"{stage}-{attempt}")
             self.event("investment_ocr", phase=stage, frame=attempt, **result)
             names = [term_key(line) for line in result["raw"]]
@@ -642,8 +709,8 @@ class Run:
         if image is None:
             _, image, _ = self.observe(("investment",), 5)
         strip = self.root / f"round-{self.round}-refresh-count-{phase}.png"
-        image.crop((580, 800, 714, 841)).resize((536, 164), Image.Resampling.LANCZOS).save(strip)
-        raw = self.investment_ocr(ocr, catalog, strip)["raw"]
+        count_image = image.crop((580, 800, 714, 841)).resize((536, 164), Image.Resampling.LANCZOS)
+        raw = self.read_crop(ocr, catalog, count_image, strip, "investments")["raw"]
         count = re.search(r"剩[余餘]次数([01])$", "".join(char for line in raw for char in line if char.isalnum()))
         self.event("refresh_count_ocr", raw=raw, phase=phase)
         if not count:
@@ -698,14 +765,20 @@ class Run:
             return current["matched"] == cards and exit_card_choice(cards, image, special)[0] == index
 
         self.event("investment_exit_card", name=cards[index], index=index, unseen_badge=unseen)
-        self.return_home(self.confirm_investment(index, verify_card, verify_retries=2))
+        def verify_selected(image):
+            current = self.recognize_investments(ocr, catalog, image, f"round-{self.round}-selected")
+            self.event("investment_selected_ocr", index=index, **current)
+            return current["matched"] == cards
+
+        self.return_home(self.confirm_investment(index, verify_card, verify_retries=2,
+                                                 verify_selected=verify_selected))
         return True
 
     def run_openings(self, ocr, catalog, modifier_names, required, excluded, require_all, targets, count, special):
         for self.round in range(1, count + 1):
             for step in STEPS[:3]:
                 self.advance(*step)
-            self.settle(8)
+            self.settle(8, "modifiers")
 
             modifiers = ()
             modifier_match = True
@@ -757,7 +830,7 @@ class Run:
             self.advance(*step, retry_board_exit=retry_board_exit, allow_late_overlay=step[0] == "board",
                          centered_panel=step[0] != "board")
             if step[0] == "board_overlay":
-                self.settle(2)
+                self.settle(2, "board")
         self.completed_rounds += 1
 
     def finish_investment(self):
@@ -769,11 +842,15 @@ class Run:
         index = ordinary[0]
         return self.confirm_investment(index, lambda frame: self.ordinary_card(frame, TITLES[index]))
 
-    def confirm_investment(self, index, verify, *, verify_retries=0):
+    def confirm_investment(self, index, verify, *, verify_retries=0, verify_selected=None):
         self.advance("investment", CARD_POINTS[index], ("confirm_ready",), 8,
                      verify=verify, verify_retries=verify_retries, centered_panel=True)
-        self.advance("confirm_ready", (900, 821), ("board_overlay", "board"), 20)
-        self.settle(3)
+        def confirm(frame):
+            return selected_card(frame) == index and (verify_selected is None or verify_selected(frame))
+
+        # The bottom button is viewport-anchored even on a full 16:10 frame.
+        self.advance("confirm_ready", (900, 821), ("board_overlay", "board"), 20, verify=confirm)
+        self.settle(3, "board")
         page, _, _ = self.observe(("board_overlay", "board"), 5)
         return page
 
@@ -943,8 +1020,17 @@ def main():
             count = args.rounds or 1
             run.event("opening_settings", required=sorted(required), excluded=sorted(excluded),
                       require_all=args.require_all_modifiers, investments=sorted(targets), max_rounds=count)
-            result["opening"] = run.run_openings(args.opening_ocr, args.catalog, modifier_names, required,
-                                                 excluded, args.require_all_modifiers, targets, count, special)
+            started = time.monotonic()
+            worker = OcrWorker(args.opening_ocr, args.catalog, run.check_stop) if args.wpf else None
+            try:
+                with worker if worker is not None else nullcontext():
+                    run.worker = worker
+                    result["opening"] = run.run_openings(args.opening_ocr, args.catalog, modifier_names, required,
+                                                         excluded, args.require_all_modifiers, targets, count, special)
+            finally:
+                if worker is not None:
+                    run.event("performance", ocrCalls=worker.calls, ocrSeconds=round(worker.seconds, 3),
+                              elapsedSeconds=round(time.monotonic() - started, 3), savedFrames=run.saved_frames)
         elif args.investment_ocr:
             run.event("investment_targets", targets=sorted(targets))
             if args.rounds:
